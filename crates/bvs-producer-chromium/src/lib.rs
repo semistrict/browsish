@@ -1060,10 +1060,14 @@ impl ChromiumSession {
 
     /// Attaches a `/media-stream` subscriber, which sees only the pages in `scope` (all when
     /// `None`).
-    pub fn attach_media(&self, tx: mpsc::Sender<Vec<u8>>, scope: Option<PageScope>) -> u64 {
+    pub fn attach_media(
+        &self,
+        tx: mpsc::Sender<Vec<u8>>,
+        scope: Option<PageScope>,
+        filter: SubscriberFilter,
+    ) -> u64 {
         let known = Arc::new(Mutex::new(ClientKnownResources::default()));
-        self.sink
-            .attach_client(0, tx, known, SubscriberFilter::MediaOnly, scope)
+        self.sink.attach_client(0, tx, known, filter, scope)
     }
 
     /// Give adaptive players the download rate of the slowest viewer. Zero lifts the limit.

@@ -1,5 +1,6 @@
 import { A11yOverlay } from "./a11y/overlay";
 import { Downlink } from "./transport/downlink";
+import { AudioStream } from "./audio/stream";
 import { BvsAudioPlayer } from "./audio/player";
 import { BackgroundPause } from "./background_pause";
 import { PauseGate } from "./pause_gate";
@@ -2546,7 +2547,17 @@ async function boot() {
 
   const onRemoteEvent = (ev: RemoteViewEvent) => {
     switch (ev.type) {
+      case "fatalClose":
+      case "asleep":
+      case "connectionFailed":
+      case "sessionConflict":
+      case "sessionTakenOver":
+        sound?.setConnected(false);
+        break;
+    }
+    switch (ev.type) {
       case "status":
+        sound?.setConnected(ev.connected && ev.transport !== "WebTransport");
         downlink.setConnected(ev.connected);
         onStatus(ev.connected, ev.transport);
         break;
@@ -2655,6 +2666,8 @@ async function boot() {
   const basePageWsUrl = bareMode
     ? wsEndpoint()
     : withViewerSessionParams(wsEndpoint(), getOrCreateViewerId(), initialSessionMode);
+  // Older native hosts use inline audio to keep background playback alive.
+  const splitSound = !window.__BROWSISH_NATIVE__ || window.__BROWSISH_NATIVE__.capabilities?.audioStream;
   const pageWsUrl = initialRoute
     ? (() => {
         const u = new URL(basePageWsUrl);
@@ -2663,6 +2676,9 @@ async function boot() {
       })()
     : basePageWsUrl;
 
+  const socket = new URL(pageWsUrl);
+  if (splitSound) socket.searchParams.set("audio_split", "1");
+  const sound = splitSound ? new AudioStream(socket.href, audioPlayer, () => backend.noteAudio?.()) : null;
   backend = await createRemoteView(
     canvas,
     {
@@ -2670,7 +2686,7 @@ async function boot() {
       forceSoftware,
       preferNativeMetal: true,
       record: recordLimits(),
-      wsUrl: pageWsUrl,
+      wsUrl: socket.href,
       wtUrl,
       wtCertHashBase64,
       netProfile: netSelect.value,

@@ -2417,11 +2417,19 @@ async fn media_stream_handler(
     let requested_tab = params.get("tab").and_then(|v| v.parse::<u32>().ok());
     let scope = tab_link::tab_scope(&headers, &state.boot_id);
     let site = tab_link::SiteLock::from_headers(&headers).filter(|_| scope != tab_link::TabScope::Browser);
-    let (wire_tx, wire_rx) = mpsc::channel::<Vec<u8>>(128);
+    // Split before enqueueing. A new viewer can receive megabytes of cached
+    // video, but live audio must never wait for those bytes on the wire.
+    let filter = match params.get("lane").map(String::as_str) {
+        Some("audio") => SubscriberFilter::AudioOnly,
+        Some("video") => SubscriberFilter::VideoOnly,
+        _ => SubscriberFilter::MediaOnly,
+    };
+    let audio = filter == SubscriberFilter::AudioOnly;
+    let (wire_tx, wire_rx) = mpsc::channel::<Vec<u8>>(if audio { 8 } else { 128 });
 
     tokio::spawn(async move {
         let mut tab_list_rx = state.tab_list_watch.subscribe();
-        let (raw_tx, mut raw_rx) = mpsc::channel::<Vec<u8>>(VIEWER_QUEUE);
+        let (raw_tx, mut raw_rx) = mpsc::channel::<Vec<u8>>(if audio { 32 } else { VIEWER_QUEUE });
         let mut active: Option<(u32, Arc<ChromiumSession>, u64)> = None;
 
         let pick_target =
@@ -2441,16 +2449,20 @@ async fn media_stream_handler(
             };
 
         if let Some((tid, sess, media_scope)) = pick_target(&state) {
-            let sub_id = sess.attach_media(raw_tx.clone(), media_scope);
+            let sub_id = sess.attach_media(raw_tx.clone(), media_scope, filter);
             active = Some((tid, sess, sub_id));
         }
 
         let mut keepalive = tokio::time::interval(STREAM_KEEPALIVE);
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        keepalive.tick().await; // consume immediate tick
+        // A silent page must signal immediately that its audio stream is open.
+        if !audio {
+            keepalive.tick().await;
+        }
 
         loop {
             tokio::select! {
+                _ = wire_tx.closed() => break,
                 changed = tab_list_rx.changed() => {
                     if changed.is_err() {
                         break;
@@ -2461,7 +2473,7 @@ async fn media_stream_handler(
                             if let Some((_, prev, sub_id)) = active.take() {
                                 prev.detach_if(sub_id);
                             }
-                            let sub_id = next_s.attach_media(raw_tx.clone(), media_scope);
+                            let sub_id = next_s.attach_media(raw_tx.clone(), media_scope, filter);
                             active = Some((next_id, next_s, sub_id));
                         }
                     } else if let Some((_, prev, sub_id)) = active.take() {
@@ -2492,7 +2504,11 @@ async fn media_stream_handler(
     let frames = futures_util::stream::unfold(wire_rx, |mut rx| async move {
         rx.recv().await.map(|bytes| (bytes, rx))
     });
-    streamed_frames(frames)
+    let mut response = streamed_frames(frames).into_response();
+    if audio {
+        response.headers_mut().insert("x-browsish-lane", header::HeaderValue::from_static("audio"));
+    }
+    response
 }
 
 /// `GET /image-stream?key=`: the images of the viewer that connected with `images=<key>` (see
@@ -3022,6 +3038,7 @@ impl SessionExit {
 struct ClientTakes {
     /// `media_split=1`: video and audio come over `/media-stream` instead.
     media_split: bool,
+    audio_split: bool,
     /// `patches=1`, `typing=1`.
     understands: Understands,
 }
@@ -3035,6 +3052,7 @@ impl ClientTakes {
         };
         Self {
             media_split: set("media_split"),
+            audio_split: set("audio_split"),
             understands: Understands { patches: set("patches"), typing: set("typing") },
         }
     }
@@ -3042,6 +3060,8 @@ impl ClientTakes {
     fn filter(self) -> SubscriberFilter {
         if self.media_split {
             SubscriberFilter::UiOnly
+        } else if self.audio_split {
+            SubscriberFilter::AllExceptAudio
         } else {
             SubscriberFilter::All
         }

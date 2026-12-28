@@ -1288,7 +1288,9 @@ void BvsClient::SendAudioPlanarF32(uint32_t stream_id,
           st_ptr->resample_phase = 0.0;
           st_ptr->has_prev_sample = false;
         }
-        if (st_ptr->pending_interleaved.empty()) {
+        // Anchor a run once. Its Opus packets advance by sample count, even
+        // when complete packets leave no residual samples between callbacks.
+        if (st_ptr->last_input_ts_us == 0) {
           st_ptr->pending_ts_us = timestamp_us;
         }
         st_ptr->last_input_ts_us = timestamp_us;

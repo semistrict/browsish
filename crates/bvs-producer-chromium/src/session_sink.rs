@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bvs_proto::{
     LayerQuad, LayerQuadKind, ServerMessage, content_id, decode_server_message,
-    encode_server_message, is_media_message,
+    encode_server_message, is_media_message, MSG_AUDIO_CHUNK,
 };
 
 use crate::display_list_version::DisplayListVersion;
@@ -120,17 +120,26 @@ pub enum SubscriberFilter {
     UiOnly,
     /// Compressed video configs, inter-frame video packets, present ticks, and audio only.
     MediaOnly,
+    /// A viewer receiving sound directly, independently of video decoding and rendering.
+    AudioOnly,
+    VideoOnly,
+    /// Native viewer taking UI and video inline, with sound on its own connection.
+    AllExceptAudio,
 }
 
 impl SubscriberFilter {
     #[inline]
     fn wants_ui(self) -> bool {
-        !matches!(self, Self::MediaOnly)
+        matches!(self, Self::All | Self::UiOnly | Self::AllExceptAudio)
     }
 
     #[inline]
-    fn wants_media(self) -> bool {
-        !matches!(self, Self::UiOnly)
+    fn wants_video(self) -> bool {
+        !matches!(self, Self::UiOnly | Self::AudioOnly)
+    }
+
+    fn wants_audio(self) -> bool {
+        matches!(self, Self::All | Self::MediaOnly | Self::AudioOnly)
     }
 }
 
@@ -167,8 +176,8 @@ impl ActiveSubscriber {
         !self.withheld && self.filter.wants_ui()
     }
 
-    fn wants_media(&self) -> bool {
-        !self.withheld && self.filter.wants_media()
+    fn wants_video(&self) -> bool {
+        !self.withheld && self.filter.wants_video()
     }
 
     fn in_scope(&self, url: &str) -> bool {
@@ -369,7 +378,7 @@ fn send_resources(snap: &SessionSnapshot, sub: &ActiveSubscriber, only: Option<&
         }
     }
 
-    if sub.filter.wants_media() {
+    if sub.filter.wants_video() {
         let drawn = |surface_id: &u64| only.is_none_or(|o| o.surfaces.contains(surface_id));
         // Prioritize current players over old surfaces left by previous pages. Send each
         // presentation with its packets, before another surface can fill the channel.
@@ -953,7 +962,7 @@ impl SessionSink {
         snap.external_video_configs
             .insert(surface_id, frame.clone());
         subs.retain(|s| {
-            if !s.wants_media() {
+            if !s.wants_video() {
                 return !s.tx.is_closed();
             }
             send_droppable(&s.tx, frame.clone())
@@ -966,7 +975,7 @@ impl SessionSink {
         snap.external_texture_presents
             .insert(surface_id, frame.clone());
         subs.retain(|s| {
-            if !s.wants_media() {
+            if !s.wants_video() {
                 return !s.tx.is_closed();
             }
             send_droppable(&s.tx, frame.clone())
@@ -1008,7 +1017,7 @@ impl SessionSink {
                 gop.push(tick, &frame);
             }
             subs.retain(|s| {
-                if !s.wants_media() {
+                if !s.wants_video() {
                     return !s.tx.is_closed();
                 }
                 send_droppable(&s.tx, frame.clone())
@@ -1163,11 +1172,13 @@ impl SessionSink {
     }
 
     pub fn emit_transient(&self, frame: Vec<u8>) {
-        let is_media = frame.get(3).copied().is_some_and(is_media_message);
+        let kind = frame.get(3).copied().unwrap_or_default();
         let mut guard = self.state.lock().unwrap();
         guard.1.retain(|s| {
-            let wanted = if is_media {
-                s.wants_media()
+            let wanted = if kind == MSG_AUDIO_CHUNK {
+                !s.withheld && s.filter.wants_audio()
+            } else if is_media_message(kind) {
+                s.wants_video()
             } else {
                 s.wants_ui()
             };
@@ -1774,6 +1785,32 @@ mod tests {
 
         fn withheld(on: bool) -> Vec<u8> {
             withheld_frame(on)
+        }
+
+        #[test]
+        fn separate_audio_skips_video_replay_and_follows_the_same_site_scope() {
+            let sink = SessionSink::new(None);
+            sink.emit_meta(HOME, meta(HOME));
+            sink.emit_external_texture(42, 5, true, b"key".to_vec());
+            sink.emit_scene(scene_of(vec![LayerQuadKind::ExternalTexture {
+                surface_id: 42,
+                dst_rect: bvs_proto::Rect::xywh(0.0, 0.0, 8.0, 8.0),
+            }]));
+            let mut audio = attach_scoped(&sink, SubscriberFilter::AudioOnly);
+            let mut video = attach_scoped(&sink, SubscriberFilter::VideoOnly);
+            let mut native = attach_scoped(&sink, SubscriberFilter::AllExceptAudio);
+            assert_eq!(drain(&mut video), vec![b"key".to_vec()]);
+            assert!(drain(&mut native).contains(&b"key".to_vec()));
+            let packet = vec![0x56, 0x42, 1, MSG_AUDIO_CHUNK];
+            sink.emit_transient(packet.clone());
+            assert_eq!(drain(&mut audio), vec![packet.clone()]);
+            assert!(drain(&mut video).is_empty());
+            assert!(drain(&mut native).is_empty());
+
+            let away = "https://other.com/";
+            sink.emit_meta(away, meta(away));
+            sink.emit_transient(packet);
+            assert!(drain(&mut audio).is_empty());
         }
 
         #[test]

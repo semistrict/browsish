@@ -1162,6 +1162,7 @@ impl NativeHostCore {
                     y: arg_f32(1),
                 });
             }
+            "noteAudio" => self.last_audio_at = Some(Instant::now()),
             "setDownlink" => {
                 view.transport.send(ClientMessage::MediaFeedback {
                     last_mile_kbps: arg_u32(0),

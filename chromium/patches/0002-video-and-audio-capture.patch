@@ -131,7 +131,7 @@ index a8aa27f..36dce04 100644
        create_time_(base::TimeTicks::Now()),
        stats_reporter_(audio_parameters,
                        AudioDeviceStatsReporter::Type::kOutput) {
-@@ -115,6 +128,36 @@ void AudioOutputDeviceThreadCallback::Process(uint32_t control_signal) {
+@@ -115,6 +128,43 @@ void AudioOutputDeviceThreadCallback::Process(uint32_t control_signal) {
    // memory.
    render_callback_->Render(delay, delay_timestamp, glitch_info,
                             output_bus_.get());
@@ -150,7 +150,14 @@ index a8aa27f..36dce04 100644
 +          if (a > peak) peak = a;
 +        }
 +      }
-+      if (peak >= 1e-5f) {
++      // Encode short pauses as samples. Gating each callback separately
++      // splices syllables together and starves the remote playout clock.
++      // Never start a stream for a silent page, and stop after 500 ms.
++      if (peak >= 1e-5f)
++        browsish_tail_frames_ = audio_parameters_.sample_rate() / 2;
++      if (browsish_tail_frames_ > 0) {
++        if (peak < 1e-5f)
++          browsish_tail_frames_ -= frames;
 +        const uint32_t sid =
 +            static_cast<uint32_t>((trace_flow_base_id_ ^
 +                                   (trace_flow_base_id_ >> 32)) &
@@ -189,15 +196,16 @@ diff --git a/media/audio/audio_output_device_thread_callback.h b/media/audio/aud
 
    AudioOutputDeviceThreadCallback(const AudioOutputDeviceThreadCallback&) =
        delete;
-@@ -59,6 +61,7 @@
+@@ -59,6 +61,8 @@
    raw_ptr<media::AudioRendererSink::RenderCallback, DanglingUntriaged>
        render_callback_;
    std::unique_ptr<media::AudioBus> output_bus_;
 +  const base::UnguessableToken browsish_frame_token_;
++  int browsish_tail_frames_ = 0;
    uint64_t callback_num_ = 0;
 
    // Base of the trace flow IDs shared with the audio service. See
-@@ -78,6 +81,17 @@
+@@ -78,6 +82,17 @@
    AudioOutputBufferParametersHelper buffer_helper_;
  };
 

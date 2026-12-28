@@ -33,3 +33,10 @@ test("viewerSocketUrl says what the client takes and preserves existing query pa
     "ws://127.0.0.1:4747/ws/surface?tab=3&patches=1&typing=1",
   );
 });
+
+test("separate audio and video follow the same tab without leaking negotiation to images", () => {
+  const ws = "wss://example.com/b/ws?tab=7&audio_split=1&session=share";
+  assert.equal(siblingStreamUrl(ws, "media-stream"), "https://example.com/b/media-stream?tab=7&lane=video");
+  assert.equal(siblingStreamUrl(ws, "media-stream", { lane: "audio" }), "https://example.com/b/media-stream?tab=7&lane=audio");
+  assert.equal(siblingStreamUrl(ws, "image-stream"), "https://example.com/b/image-stream?tab=7");
+});

@@ -29,6 +29,7 @@ export interface RemoteView extends RemoteViewCommands {
   /** A small copy of what the view draws (null: it cannot say, as the native renderer). */
   captureThumb(maxWidth: number): Promise<Thumb | null>;
   latestStats(): RemoteViewStats | null;
+  noteAudio?(): void;
   /** Closes the connection for good and frees the renderer. */
   dispose(): void;
 }
@@ -47,6 +48,7 @@ export interface BrowsishNativeBridge {
   capabilities?: {
     capture?: boolean;
     recording?: boolean;
+    audioStream?: boolean;
   };
   createView(viewId: number, config: RemoteSessionConfig): void;
   setViewRect(
@@ -132,6 +134,7 @@ function createNativeMetalView(
   const viewId = nextNativeViewId++;
   let stats: RemoteViewStats | null = null;
   let disposed = false;
+  let lastAudio = -Infinity;
   let nextReqId = 1;
   const pendingCaptures = new Map<
     number,
@@ -340,6 +343,12 @@ function createNativeMetalView(
       if (name === "resize") syncRect();
       native.command(viewId, name, args);
     }),
+    noteAudio() {
+      const now = performance.now();
+      if (disposed || now - lastAudio < 1000) return;
+      lastAudio = now;
+      native.command(viewId, "noteAudio", []);
+    },
     fling: (x, y, vx, vy) => {
       if (disposed) return false;
       native.fling(viewId, x, y, vx, vy);

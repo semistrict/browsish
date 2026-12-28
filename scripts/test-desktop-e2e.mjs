@@ -303,6 +303,13 @@ function startMockCloud() {
           return;
         }
 
+        if (sub === "media-stream" && url.searchParams.get("lane") === "audio") {
+          inst.audioStream = true;
+          res.writeHead(200, { "Content-Type": "application/octet-stream", "X-Browsish-Lane": "audio" });
+          res.write(Buffer.alloc(4));
+          return;
+        }
+
         if (sub === "link-probe") {
           // A paced 2 Mbps response through WKWebView, reported back over the native socket.
           res.writeHead(200, { "Content-Type": "application/octet-stream" });
@@ -434,6 +441,7 @@ function startMockCloud() {
 
       const agent = req.headers["user-agent"] ?? "";
       if (!agent.startsWith("browsish-desktop/")) webPageStreams.push(agent);
+      inst.audioSplit = new URL(req.url, "http://127.0.0.1").searchParams.get("audio_split") === "1";
       inst.connectCount += 1;
       inst.activeSockets.add(socket);
 
@@ -541,6 +549,8 @@ try {
   });
   assert(instances.alpha.connectCount === 1, `Expected alpha connectCount=1, got ${instances.alpha.connectCount}`);
   await waitFor("native link measurement", 5000, () => instances.alpha.downlinkKbps > 0);
+  assert(instances.alpha.audioSplit, "Metal must opt out of inline audio");
+  await waitFor("WKWebView audio stream", 5000, () => instances.alpha.audioStream);
   const kbps = instances.alpha.downlinkKbps;
   assert(kbps > 1000 && kbps < 3000, `Expected about 2 Mbps, got ${kbps} kbps`);
   console.log("PASS [1/6]: WKWebView loaded client/dist/ and connected via native Metal");
@@ -636,5 +646,6 @@ try {
     child.kill("SIGTERM");
   }
   server.close();
+  server.closeAllConnections();
   fs.rmSync(tmpHome, { recursive: true, force: true });
 }

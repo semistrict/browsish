@@ -61,3 +61,13 @@ test("a long backlog cannot turn into seconds of delayed playback", (t) => {
   for (let i = 0; i < 100; i++) packet(0);
   assert.ok(packet(0).at < 0.5);
 });
+
+test("400 ms of audio delivered together builds reserve instead of canceling speech", (t) => {
+  const { packet, scheduled } = playback(t);
+  for (let i = 0; i < 200; i++) packet(Math.ceil(i / 20) * 400);
+  // The first unexpected stall outruns startup. All subsequent bursts must join.
+  for (const [i, source] of scheduled.entries()) {
+    assert.ok(!source.stopped, `packet ${i} canceled`);
+    if (i > 1) assert.ok(Math.abs(source.at - scheduled[i - 1].at - 0.02) < 1e-6);
+  }
+});

@@ -827,6 +827,11 @@ mod apple {
             };
             let chosen = self.pending_frames.drain(0..=idx).last();
             if let Some(frame) = chosen {
+                // During replay the present can precede most of the decode.
+                // Display progress, but keep chasing the paused frame.
+                if frame.pts_us.saturating_add(8_000) >= target_pts_us {
+                    self.wanted_pts_us = None;
+                }
                 self.has_presented = true;
                 self.displayed = Some(frame.pixel_buffer);
                 return true;
@@ -858,17 +863,16 @@ mod apple {
                         if evicted.pts_us <= wanted.saturating_add(8_000) {
                             self.has_presented = true;
                             self.displayed = Some(evicted.pixel_buffer);
-                            self.wanted_pts_us = None;
+                            if evicted.pts_us.saturating_add(8_000) >= wanted {
+                                self.wanted_pts_us = None;
+                            }
                             displayed_changed = true;
                         }
                     }
                 }
 
                 if let Some(wanted) = self.wanted_pts_us {
-                    if self.present_queued_frame(wanted) {
-                        self.wanted_pts_us = None;
-                        displayed_changed = true;
-                    }
+                    displayed_changed |= self.present_queued_frame(wanted);
                 } else if !self.has_presented && !self.pending_frames.is_empty() {
                     let first = self.pending_frames.remove(0);
                     self.has_presented = true;
@@ -1254,12 +1258,8 @@ mod apple {
             if !state.passthrough {
                 return false;
             }
-            if state.present_queued_frame(timestamp_us) {
-                true
-            } else {
-                state.wanted_pts_us = Some(timestamp_us);
-                false
-            }
+            state.wanted_pts_us = Some(timestamp_us);
+            state.present_queued_frame(timestamp_us)
         }
 
         /// Releases `CVMetalTextureRef`s held from the previous frame before beginning a new draw pass.

@@ -5759,7 +5759,9 @@ async function serveInstance(params: {
     headers.set("Content-Type", "application/octet-stream");
     headers.set("Cache-Control", "no-store");
     headers.set("X-Accel-Buffering", "no");
-    return new Response(createAdaptiveMediaStream(res.body), {
+    // Audio has no video layers to shed. Preserve streaming backpressure.
+    const body = headers.get("x-browsish-lane") === "audio" ? res.body : createAdaptiveMediaStream(res.body);
+    return new Response(body, {
       status: 200,
       headers,
     });

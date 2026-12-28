@@ -21,9 +21,11 @@ export async function readFrameStream(
   url: string,
   signal: AbortSignal,
   onFrame: (frame: ArrayBuffer) => void,
+  onResponse?: (response: Response) => void,
 ): Promise<void> {
   const res = await fetch(url, { cache: "no-store", credentials: "same-origin", signal });
   if (!res.ok || !res.body) throw new NoStreamError(url, res.status);
+  onResponse?.(res);
   const reader = res.body.getReader();
   const header = new Uint8Array(4);
   let headerFill = 0;

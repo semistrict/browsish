@@ -1307,6 +1307,9 @@ export class GcpControlPlaneRouter {
       if (!upstreamRes.ok || !upstreamRes.body) {
         return finalize(new Response(upstreamRes.body, { status: upstreamRes.status, headers: upstreamRes.headers }));
       }
+      if (upstreamRes.headers.get("x-browsish-lane") === "audio") {
+        return finalize(new Response(upstreamRes.body, { headers: upstreamRes.headers }));
+      }
       const stream = createAdaptiveMediaStream(upstreamRes.body);
       return finalize(
         new Response(stream, {

@@ -14,7 +14,10 @@ export function siblingStreamUrl(
     if (!parsed.pathname.endsWith("/ws")) return null;
     parsed.protocol = parsed.protocol === "wss:" ? "https:" : "http:";
     parsed.pathname = `${parsed.pathname.slice(0, -3)}/${name}`;
-    for (const own of ["media_split", "viewer_id", "session"]) parsed.searchParams.delete(own);
+    if (name === "media-stream" && parsed.searchParams.get("audio_split") === "1") {
+      parsed.searchParams.set("lane", "video");
+    }
+    for (const own of ["audio_split", "media_split", "viewer_id", "session"]) parsed.searchParams.delete(own);
     for (const [key, value] of Object.entries(params)) parsed.searchParams.set(key, value);
     return parsed.toString();
   } catch {

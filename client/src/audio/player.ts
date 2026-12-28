@@ -2,6 +2,8 @@
 export interface AudioStats {
   chunksReceived: number;
   chunksPlayed: number;
+  underruns: number;
+  discardedChunks: number;
   opusDecodedFrames: number;
   totalBytes: number;
   lastCodec: number;
@@ -10,18 +12,23 @@ export interface AudioStats {
   contextState: string;
 }
 
-// Six Opus packets of headroom absorb bursts behind a large video frame. Spend that
-// headroom as needed, instead of reapplying the startup delay to each packet.
+// Schedule consecutive samples on the device clock. When delivery stalls, the
+// first late packet shifts the timeline by the shortfall. The rest of the burst
+// then builds up exactly the reserve needed to cover another stall of that size.
+// Only abandon a run once it would be almost a second behind live playback.
 const STARTUP_SECONDS = 0.12;
-const MAX_QUEUE_SECONDS = 0.4;
+const RESUME_SECONDS = 0.10;
+const MAX_QUEUE_SECONDS = 0.96;
 
 export class BvsAudioPlayer {
   private ctx: AudioContext | null = null;
   private decoders = new Map<number, AudioDecoder>();
-  private nextPlayTime = new Map<number, number>();
+  private timelines = new Map<number, { end: number; nextUs: number }>();
   private activeSources = new Map<number, Set<AudioBufferSourceNode>>();
   private chunksReceived = 0;
   private chunksPlayed = 0;
+  private underruns = 0;
+  private discardedChunks = 0;
   private opusDecodedFrames = 0;
   private totalBytes = 0;
   private lastCodec = -1;
@@ -33,6 +40,8 @@ export class BvsAudioPlayer {
     return {
       chunksReceived: this.chunksReceived,
       chunksPlayed: this.chunksPlayed,
+      underruns: this.underruns,
+      discardedChunks: this.discardedChunks,
       opusDecodedFrames: this.opusDecodedFrames,
       totalBytes: this.totalBytes,
       lastCodec: this.lastCodec,
@@ -87,7 +96,7 @@ export class BvsAudioPlayer {
           out[i] = floats[i * ch + c];
         }
       }
-      this.scheduleBuffer(streamId, buf);
+      this.scheduleBuffer(streamId, buf, Number(timestampUs));
       return;
     }
 
@@ -132,19 +141,26 @@ export class BvsAudioPlayer {
     for (let c = 0; c < ch; c++) {
       ad.copyTo(buf.getChannelData(c), { planeIndex: c, format: "f32-planar" });
     }
-    this.scheduleBuffer(streamId, buf);
+    this.scheduleBuffer(streamId, buf, ad.timestamp);
   }
 
-  private scheduleBuffer(streamId: number, buf: AudioBuffer): void {
+  private scheduleBuffer(streamId: number, buf: AudioBuffer, timestampUs: number): void {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
-    const next = this.nextPlayTime.get(streamId);
-    let scheduled = next === undefined || next < now ? now + STARTUP_SECONDS : next;
+    const timeline = this.timelines.get(streamId);
+    let scheduled = timeline?.end ?? now + STARTUP_SECONDS;
+    if (timeline && scheduled < now) {
+      // A new run after the sender's silence gate closed isn't network starvation.
+      const continuous = Math.abs(timestampUs - timeline.nextUs) < 200_000;
+      if (continuous) this.underruns++;
+      scheduled = now + (continuous ? RESUME_SECONDS : STARTUP_SECONDS);
+    }
     if (scheduled - now > MAX_QUEUE_SECONDS) {
       // Stop any already-queued buffers for this stream before jumping the playhead
       // so old buffered audio never overlaps the freshly resynced stream.
       const queued = this.activeSources.get(streamId);
       if (queued) {
+        this.discardedChunks += queued.size;
         for (const oldSrc of queued) {
           try {
             oldSrc.stop();
@@ -171,7 +187,7 @@ export class BvsAudioPlayer {
     }
     set.add(src);
     src.onended = () => {
-      set?.delete(src);
+      if (set?.delete(src)) this.chunksPlayed += 1;
       try {
         src.disconnect();
       } catch {
@@ -179,7 +195,9 @@ export class BvsAudioPlayer {
       }
     };
     src.start(scheduled);
-    this.nextPlayTime.set(streamId, scheduled + buf.duration);
-    this.chunksPlayed += 1;
+    this.timelines.set(streamId, {
+      end: scheduled + buf.duration,
+      nextUs: timestampUs + Math.round(buf.duration * 1_000_000),
+    });
   }
 }
