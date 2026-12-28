@@ -28,6 +28,9 @@ coverage/
 *.zip
 .keys/
 
+# Local website record/replay archives (never commit copyrighted captures)
+/.local-captures
+
 # OS / Misc
 .DS_Store
 *.log
