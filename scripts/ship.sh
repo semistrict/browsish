@@ -125,20 +125,20 @@ stage_bin() {
   if [[ -n $chrome ]]; then
     say "Staging the Chrome bundle from $chrome"
     cp -a "$chrome" "$bin/browsish-chrome"
-    pnpm --filter browsish-client run build
-    rm -rf "$bin/browsish-chrome/client-dist"
-    cp -a client/dist "$bin/browsish-chrome/client-dist"
   else
     say "Staging the live image's Chrome bundle with this commit's web client"
     registry_pull "$live_image"
     cid="$(docker create --platform linux/amd64 "$live_image" true)"
     docker cp -q "$cid:/opt/browsish" "$bin/browsish-chrome"
     docker rm "$cid" >/dev/null
-    pnpm --filter browsish-client run build
-    rm -rf "$bin/browsish-chrome/client-dist"
-    cp -a client/dist "$bin/browsish-chrome/client-dist"
   fi
+  # Keep the Chromium layer free of web-client and extension assets that live in their own layers.
+  rm -rf "$bin/browsish-chrome/client-dist" "$bin/browsish-chrome/webauthn-ext"
+  touch -r "$bin/browsish-chrome/chrome" "$bin/browsish-chrome"
   verify_chrome_bundle "$bin/browsish-chrome"
+  pnpm --filter browsish-client run build
+  rm -rf "$bin/client-dist"
+  cp -a client/dist "$bin/client-dist"
   say "Building embedded Browsish Loopin extension"
   pnpm --filter @loopin/extension run build:browsish
   rm -rf "$bin/loopin-ext"

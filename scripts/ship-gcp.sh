@@ -128,9 +128,11 @@ if [[ -n $chrome_dir ]]; then
     rm -rf "$bin_dir/browsish-chrome"
     cp -a "$chrome_dir" "$bin_dir/browsish-chrome"
   fi
+  rm -rf "$bin_dir/browsish-chrome/client-dist" "$bin_dir/browsish-chrome/webauthn-ext"
+  touch -r "$bin_dir/browsish-chrome/chrome" "$bin_dir/browsish-chrome"
   pnpm --filter browsish-client run build
-  rm -rf "$bin_dir/browsish-chrome/client-dist"
-  cp -a client/dist "$bin_dir/browsish-chrome/client-dist"
+  rm -rf "$bin_dir/client-dist"
+  cp -a client/dist "$bin_dir/client-dist"
   pnpm --filter @loopin/extension run build:browsish
   rm -rf "$bin_dir/loopin-ext"
   cp -a apps/extension/dist-browsish "$bin_dir/loopin-ext"

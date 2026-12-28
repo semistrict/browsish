@@ -21,12 +21,17 @@ ADD --checksum=sha256:16ba4a7ee12e6a4ecf0d6871e73e3beb395e1a08e9486aa609b2e9993a
 ADD --checksum=sha256:676611bd3d20e4180465146885a71ab03e2e0735de0d1b5a42fdc3a03e068f31 \
   https://github.com/semistrict/cladefs/releases/download/cladefs-6f738b4e/cladefsctl-linux-amd64 \
   /out/cladefs/cladefsctl
+RUN chmod +x /out/tools/* /out/cladefs/* \
+  && strip-elf /out/tools && strip-elf /out/cladefs
 COPY bin/browsish-chrome/ /out/browsish/
-# A release built with umask 077 can contain root-only pages and assets.
-# Chrome and the embedded web server run as browsish.
-RUN chmod +x /out/tools/* /out/cladefs/* /out/browsish/chrome /out/browsish/chrome_crashpad_handler \
+# A release built with umask 077 can contain root-only files. Chrome runs as browsish.
+RUN chmod +x /out/browsish/chrome /out/browsish/chrome_crashpad_handler \
   && chmod -R a+rX /out/browsish \
-  && strip-elf /out/tools && strip-elf /out/cladefs && strip-elf /out/browsish
+  && strip-elf /out/browsish
+
+FROM --platform=linux/amd64 debian:trixie-slim AS client-dist
+COPY bin/client-dist/ /out/
+RUN chmod -R a+rX /out
 
 FROM --platform=linux/amd64 debian:trixie-slim
 
@@ -82,12 +87,12 @@ COPY --from=binaries /out/tools/ /usr/local/bin/
 COPY --from=mwader/static-ffmpeg:9.1 /ffmpeg /usr/local/bin/ffmpeg
 COPY --from=mcp-deps /opt/browsish-mcp /opt/browsish-mcp
 COPY --from=binaries /out/browsish/ /opt/browsish/
+COPY --from=binaries /out/cladefs/ /usr/local/bin/
+COPY container/native-messaging-hosts/ /etc/chromium/native-messaging-hosts/
+COPY container/webauthn-ext/ /opt/browsish/webauthn-ext/
 COPY bin/browsish-exitd /usr/local/bin/browsish-exitd
 COPY bin/browsish-nm-bridge /usr/local/bin/browsish-nm-bridge
-COPY container/webauthn-ext/ /opt/browsish/webauthn-ext/
 COPY bin/loopin-ext/ /opt/browsish-loopin-ext/
-COPY container/native-messaging-hosts/ /etc/chromium/native-messaging-hosts/
-COPY --from=binaries /out/cladefs/ /usr/local/bin/
 
 RUN chmod +x /usr/local/bin/browsish-exitd /usr/local/bin/browsish-nm-bridge \
   && chmod -R a+rX /opt/browsish-loopin-ext \
@@ -101,12 +106,13 @@ COPY --chmod=0755 container/entrypoint.sh /usr/local/bin/browsish-entrypoint
 COPY --chmod=0755 container/browsish-ctl /usr/local/bin/browsish-ctl
 COPY --chmod=0755 container/browsish-volume /usr/local/bin/browsish-volume
 COPY --chmod=0755 container/browsish-runtime /usr/local/bin/browsish-runtime
+# Keep the web client in its own final layer so UI changes never invalidate the Chromium layer.
+COPY --from=client-dist /out/ /opt/browsish/client-dist/
 
 USER browsish
 RUN test -r /opt/browsish/client-dist/index.html \
   && test -r /opt/browsish-loopin-ext/manifest.json \
-  && find /opt/browsish/client-dist /opt/browsish-loopin-ext ! -readable -print > /tmp/unreadable \
-  && test ! -s /tmp/unreadable && rm /tmp/unreadable
+  && test -z "$(find /opt/browsish/client-dist /opt/browsish-loopin-ext ! -readable -print)"
 USER root
 
 EXPOSE 4747 4748 4749
