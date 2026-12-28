@@ -51,11 +51,9 @@ node --test tests/slow_net/replay.mjs
 node --test --test-name-pattern="Magnets" tests/slow_net/replay.mjs
 ```
 
-These are opt-in regression tests with assertions for correct playback.
-They exit nonzero while the corresponding failures remain.
-Move each case into the regular client suite when its fix lands.
+The regular client test suite runs these same cases via `client/tests/playback_replay.test.mjs`.
 
-- **Magnets** checks that two long delivery stalls followed by bursts do not erase queued speech.
+- **Magnets** checks that two long delivery stalls followed by bursts preserve all speech with at most one rebuffer.
 - **Game Boy embed** and **Me at the zoo** allow one initial rebuffer, then check for gaps and overlaps with less than half a second of queued sound.
 - **Buffered probe** checks that a 192 KiB response delivered in one 1.1 ms burst during a 791 ms request cannot raise the speed reported to the remote browser above the preceding measured rate.
 

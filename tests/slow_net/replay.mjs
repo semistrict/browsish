@@ -1,4 +1,4 @@
-// Opt-in regression reproductions: node --test tests/slow_net/replay.mjs
+// Run the playback regressions alone with node --test tests/slow_net/replay.mjs
 // Each assertion describes the desired behavior. No browser, network or sleeps.
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -15,6 +15,7 @@ function replay(t, deltas) {
     ticks += delta;
     const now = ticks * 128 / 44100;
     const source = packet(now * 1000);
+    assert.equal(source.duration, source.buffer.duration, "keep every sample of speech");
     maxLead = Math.max(maxLead, source.at - now);
   }
   const stats = drain();
@@ -35,7 +36,8 @@ function replay(t, deltas) {
 }
 
 test("Magnets: preserve speech through two stalls and the bursts that follow", t => {
-  const { maxLead } = replay(t, magnets);
+  const { gaps, maxLead } = replay(t, magnets);
+  assert.ok(gaps.length <= 1, "the second stall must fit in the recovery reserve");
   assert.ok(maxLead < 1.5, "the burst must not cause unbounded playback delay");
 });
 

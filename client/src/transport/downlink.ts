@@ -1,6 +1,7 @@
 // A segment's average bitrate says how much the player asked for, not how much the
 // link could carry. Time a short continuous transfer through the same edge instead.
 const PROBE_BYTES = 192 * 1024;
+const MAX_KBPS = 100_000;
 const REFRESH_MS = 120_000;
 
 export async function measureDownlink(
@@ -38,11 +39,15 @@ export async function measureDownlink(
   if (entry && entry.startTime >= requestedAt - 1 && entry.responseStart > 0 && entry.responseEnd > entry.responseStart) {
     elapsed = entry.responseEnd - entry.responseStart;
     transferred = bytes;
-  } else if (elapsed < 1 || transferred < bytes / 2) {
+  }
+  // If even our maximum reportable rate couldn't transfer this many bytes
+  // in the measured window, we may just be timing a buffered handoff. Use
+  // the whole fetch as a conservative estimate, including on the first probe.
+  if (transferred < bytes / 2 || elapsed < (transferred * 8) / MAX_KBPS) {
     elapsed = now() - requestedAt;
     transferred = bytes;
   }
-  return Math.max(256, Math.min(100_000, Math.round((transferred * 8) / Math.max(1, elapsed))));
+  return Math.max(256, Math.min(MAX_KBPS, Math.round((transferred * 8) / Math.max(1, elapsed))));
 }
 
 /** The same web UI measures the path for web and native viewers. */

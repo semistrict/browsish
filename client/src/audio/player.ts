@@ -12,18 +12,41 @@ export interface AudioStats {
   contextState: string;
 }
 
-// Schedule consecutive samples on the device clock. When delivery stalls, the
-// first late packet shifts the timeline by the shortfall. The rest of the burst
-// then builds up exactly the reserve needed to cover another stall of that size.
-// Only abandon a run once it would be almost a second behind live playback.
+// Keep interactive startup short. After losing a whole packet on an established
+// stream, wait for a block of speech before resuming. A render-quantum slip
+// alone shouldn't trigger that wait.
 const STARTUP_SECONDS = 0.12;
-const MAX_RESUME_SECONDS = 0.1;
+const REBUFFER_SECONDS = 0.2;
+const RECOVERY_TARGET_SECONDS = 0.4;
 const MAX_QUEUE_SECONDS = 0.96;
+const MAX_RECOVERY_SECONDS = 1.4;
+
+interface Timeline {
+  end: number;
+  nextUs: number;
+  established: boolean;
+  // How far starvation has shifted playback from the original sample clock.
+  // This much of a catch-up burst is expected, subject to an absolute bound.
+  shift: number;
+  silence: number;
+}
+
+// Check every channel, including transients. Only shorten pauses whose
+// entire packet is below -66 dBFS, never speed up the decoded speech.
+function isSilent(buf: AudioBuffer): boolean {
+  for (let c = 0; c < buf.numberOfChannels; c++) {
+    const samples = buf.getChannelData(c);
+    for (let i = 0; i < samples.length; i++) {
+      if (Math.abs(samples[i]) >= 0.0005) return false;
+    }
+  }
+  return true;
+}
 
 export class BvsAudioPlayer {
   private ctx: AudioContext | null = null;
   private decoders = new Map<number, AudioDecoder>();
-  private timelines = new Map<number, { end: number; nextUs: number }>();
+  private timelines = new Map<number, Timeline>();
   private activeSources = new Map<number, Set<AudioBufferSourceNode>>();
   private chunksReceived = 0;
   private chunksPlayed = 0;
@@ -148,17 +171,27 @@ export class BvsAudioPlayer {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
     const timeline = this.timelines.get(streamId);
+    const continuous = timeline !== undefined && Math.abs(timestampUs - timeline.nextUs) < 200_000;
     let scheduled = timeline?.end ?? now + STARTUP_SECONDS;
-    if (timeline && scheduled < now) {
-      // A new run after the sender's silence gate closed isn't network starvation.
-      const continuous = Math.abs(timestampUs - timeline.nextUs) < 200_000;
-      if (continuous) this.underruns++;
-      // Don't turn a single late render quantum into a full restart. Leave
-      // several quanta for the device, then scale the reserve with the miss.
-      const reserve = Math.min(MAX_RESUME_SECONDS, Math.max(0.008, now - scheduled));
-      scheduled = now + (continuous ? reserve : STARTUP_SECONDS);
+    let shift = continuous ? timeline.shift : 0;
+    if (scheduled < now) {
+      const missed = now - scheduled;
+      if (continuous) {
+        this.underruns++;
+        const reserve = missed < buf.duration
+          ? Math.max(0.008, missed)
+          : timeline.established ? REBUFFER_SECONDS : STARTUP_SECONDS;
+        shift += missed + reserve;
+        scheduled = now + reserve;
+      } else {
+        // A new run after the sender's silence gate closed.
+        scheduled = now + STARTUP_SECONDS;
+      }
     }
-    if (scheduled - now > MAX_QUEUE_SECONDS) {
+    // The stall itself isn't a backlog. Only resync if the sender outruns
+    // real time or the total delay would become excessive.
+    if (scheduled - now > Math.min(MAX_QUEUE_SECONDS + shift, MAX_RECOVERY_SECONDS)) {
+      shift = 0;
       // Stop any already-queued buffers for this stream before jumping the playhead
       // so old buffered audio never overlaps the freshly resynced stream.
       const queued = this.activeSources.get(streamId);
@@ -180,6 +213,19 @@ export class BvsAudioPlayer {
       }
       scheduled = now + STARTUP_SECONDS;
     }
+    // Pay back excess delay during pauses. Keep the first 80 ms intact,
+    // then trim at most half of each silent packet until jitter fits again.
+    let silence = 0;
+    let duration = buf.duration;
+    const excess = scheduled - now - RECOVERY_TARGET_SECONDS;
+    if (continuous && excess > 0 && shift > 0 && isSilent(buf)) {
+      silence = timeline.silence + buf.duration;
+      if (timeline.silence >= 0.08) {
+        const trim = Math.min(duration / 2, shift, excess);
+        duration -= trim;
+        shift -= trim;
+      }
+    }
     const src = this.ctx.createBufferSource();
     src.buffer = buf;
     src.connect(this.ctx.destination);
@@ -197,9 +243,12 @@ export class BvsAudioPlayer {
         // ignore
       }
     };
-    src.start(scheduled);
+    src.start(scheduled, 0, duration);
     this.timelines.set(streamId, {
-      end: scheduled + buf.duration,
+      end: scheduled + duration,
+      silence,
+      established: continuous,
+      shift,
       nextUs: timestampUs + Math.round(buf.duration * 1_000_000),
     });
   }

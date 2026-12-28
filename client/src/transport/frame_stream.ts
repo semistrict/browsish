@@ -22,8 +22,9 @@ export async function readFrameStream(
   signal: AbortSignal,
   onFrame: (frame: ArrayBuffer) => void,
   onResponse?: (response: Response) => void,
+  priority: RequestPriority = "auto",
 ): Promise<void> {
-  const res = await fetch(url, { cache: "no-store", credentials: "same-origin", signal });
+  const res = await fetch(url, { cache: "no-store", credentials: "same-origin", signal, priority });
   if (!res.ok || !res.body) throw new NoStreamError(url, res.status);
   onResponse?.(res);
   const reader = res.body.getReader();

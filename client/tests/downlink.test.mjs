@@ -61,3 +61,16 @@ test("a reconnect reports the cached rate without starting a competing transfer"
   assert.deepEqual(reports, [rate, rate]);
   assert.equal(request.mock.callCount(), 1);
 });
+
+test("a buffered first probe uses the whole request even across multiple reads", async (t) => {
+  const entry = { startTime: 0, responseStart: 799, responseEnd: 800 };
+  const resource = t.mock.method(performance, "getEntriesByName", () => [entry]);
+  assert.equal(await measureDownlink(transfer([192]), () => 800, 0), 1966);
+  resource.mock.restore();
+  const clock = [799, 800, 800];
+  assert.equal(await measureDownlink(transfer([32, 160]), () => clock.shift(), 0), 1966);
+});
+
+test("a genuine fast fetch can still reach the reportable limit", async () => {
+  assert.equal(await measureDownlink(transfer([192]), () => 12, 0), 100_000);
+});

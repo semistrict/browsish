@@ -45,7 +45,7 @@ export class AudioStream {
       }, (response) => {
         // A server that ignored the lane parameters still sends inline audio.
         if (response.headers.get("x-browsish-lane") !== "audio") ctrl.abort();
-      });
+      }, "high");
     } catch (error) {
       if (error instanceof NoStreamError && [401, 403, 404, 405].includes(error.status)) return;
     }

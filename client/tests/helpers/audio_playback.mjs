@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { BvsAudioPlayer } from "../../src/audio/player.ts";
 
 // Drive the real scheduler with decoded sample counts and a manual device
@@ -13,7 +14,7 @@ export function playback(t) {
     if (time < now) throw new Error("Audio clock moved backwards");
     now = time;
     for (const source of active) {
-      if (source.stopped || source.at + source.buffer.duration <= now) {
+      if (source.stopped || source.at + source.duration <= now) {
         active.delete(source);
         source.onended?.();
       }
@@ -23,13 +24,16 @@ export function playback(t) {
     state = "running";
     get currentTime() { return now; }
     createBuffer(_, frames, hz) {
-      return { duration: frames / hz, getChannelData: () => new Float32Array(frames) };
+      const data = new Float32Array(frames);
+      return { duration: frames / hz, numberOfChannels: 1, getChannelData: () => data };
     }
     createBufferSource() {
       return {
         connect() {},
         disconnect() {},
-        start(at) {
+        start(at, offset = 0, duration = this.buffer.duration) {
+          assert.equal(offset, 0);
+          this.duration = duration;
           this.at = Math.max(at, now);
           scheduled.push(this);
           active.add(this);
@@ -45,10 +49,10 @@ export function playback(t) {
   const player = new BvsAudioPlayer();
   player.unlock();
   return {
-    packet(arrivalMs, id = 1) {
+    packet(arrivalMs, id = 1, amplitude = 0.25) {
       advanceTo(arrivalMs / 1000);
       const time = timestamps.get(id) ?? 0n;
-      player.enqueue(id, 0, 48000, 1, time, new Uint8Array(960 * 4));
+      player.enqueue(id, 0, 48000, 1, time, new Uint8Array(new Float32Array(960).fill(amplitude).buffer));
       timestamps.set(id, time + 20_000n);
       return scheduled.at(-1);
     },

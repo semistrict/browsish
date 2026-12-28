@@ -49,3 +49,25 @@ test("a packet one millisecond late doesn't cause a full rebuffer", (t) => {
   assert.ok(resumed.at - (first.at + 0.02) < 0.015);
   assert.ok(Math.abs(packet(161).at - resumed.at - 0.02) < 1e-6);
 });
+
+test("after a long stall only sustained silence can shorten the recovery queue", (t) => {
+  const { packet, scheduled } = playback(t);
+  packet(0);
+  packet(20);
+  for (let i = 0; i < 40; i++) packet(800);
+  const speech = packet(820);
+  assert.ok(speech.at - 0.82 > 0.8);
+  for (let i = 1; i <= 60; i++) {
+    const quiet = packet(820 + 20 * i, 1, 0);
+    if (i <= 4) assert.equal(quiet.duration, 0.02, "preserve short pauses");
+    assert.ok(quiet.duration >= 0.01);
+  }
+  const next = packet(2040);
+  assert.ok(next.at - 2.04 < 0.5, "recover toward live during silence");
+  assert.ok(next.at - 2.04 >= 0.35, "keep room for jitter");
+  for (const [i, source] of scheduled.entries()) {
+    assert.ok(!source.stopped);
+    if (source.buffer.getChannelData(0)[0]) assert.equal(source.duration, 0.02);
+    if (i > 2) assert.ok(Math.abs(source.at - scheduled[i - 1].at - scheduled[i - 1].duration) < 1e-6);
+  }
+});
