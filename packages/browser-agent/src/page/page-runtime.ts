@@ -1004,5 +1004,6 @@ function createRuntime(): LoopinPageRuntime {
 }
 
 if (typeof window !== "undefined" && window.__loopin?.version !== PAGE_RUNTIME_VERSION) {
+  window.__loopin?.destroyOverlay?.();
   window.__loopin = createRuntime();
 }

@@ -1,7 +1,7 @@
 import { agentColor, formatTabShareId } from "@loopin/protocol";
 import type { AgentRequest, AgentStateSnapshot, BrowsishHandoffStage } from "../agent-api";
 import type { TabInfo } from "../platform";
-import { describeRecentActivity, getRecentActivityKind } from "../state/activity";
+import { describeRecentActivity, getRecentActivityKind, nextRelativeAgeChangeMs } from "../state/activity";
 import { isAgentActive, type LocalAttachedTab, type PairedCliClient, type TabDescriptor } from "../state/store";
 import { buildTabShareMessage, buildTabShareUrl } from "./agent-instructions";
 import markup from "./popup-markup.html?raw";
@@ -217,6 +217,7 @@ export function mountPopup(host: PopupHost, root: Document | ShadowRoot = docume
   let currentState: AgentStateSnapshot | null = null;
   let currentActiveTab: TabInfo | null = null;
   let devicePollTimer: ReturnType<typeof setInterval> | null = null;
+  let ageRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   let autoRegrantAttempted = false;
   let pairCopyResetTimer: ReturnType<typeof setTimeout> | null = null;
   let browsishSending = false;
@@ -888,11 +889,13 @@ export function mountPopup(host: PopupHost, root: Document | ShadowRoot = docume
     siteAccess.classList.toggle("hidden", !approval);
     viewSignedIn.classList.toggle("hidden", !active || Boolean(approval));
     if (approval) {
+      clearAgeRefreshTimer();
       siteLabel.textContent = approval.site;
       return;
     }
 
     if (!active) {
+      clearAgeRefreshTimer();
       editingLocalUrl = false;
       renderSignedOut(state);
       return;
@@ -916,6 +919,7 @@ export function mountPopup(host: PopupHost, root: Document | ShadowRoot = docume
     syncIframePermissions(state);
     renderBrowsish(state);
     renderOtherTabs(state);
+    scheduleAgeRefresh(state);
     renderAccessRemovals(state);
     if (!host.hostAccount) renderEncryption(state);
   }
@@ -923,6 +927,38 @@ export function mountPopup(host: PopupHost, root: Document | ShadowRoot = docume
   // -----------------------------------------------------------------------------
   // Refresh loop
   // -----------------------------------------------------------------------------
+
+  function clearAgeRefreshTimer(): void {
+    if (ageRefreshTimer !== null) {
+      clearTimeout(ageRefreshTimer);
+      ageRefreshTimer = null;
+    }
+  }
+
+  function scheduleAgeRefresh(state: AgentStateSnapshot): void {
+    clearAgeRefreshTimer();
+    const now = Date.now();
+    let earliest: number | null = null;
+    for (const tab of state.attachedTabs) {
+      if (!tab.activeTabGranted) continue;
+      const recent = getRecentActivityKind(tab.activity, now);
+      if (!recent) continue;
+      const delay = nextRelativeAgeChangeMs(recent.at, now);
+      if (delay !== null && (earliest === null || delay < earliest)) {
+        earliest = delay;
+      }
+    }
+    if (earliest === null) return;
+    ageRefreshTimer = setTimeout(() => {
+      ageRefreshTimer = null;
+      if (!currentSub.isConnected || !currentState || !isAgentActive(currentState) || pendingSite(currentState)) {
+        return;
+      }
+      renderCurrentTab(currentState);
+      renderOtherTabs(currentState);
+      scheduleAgeRefresh(currentState);
+    }, earliest);
+  }
 
   function manageDevicePollTimer(active: boolean): void {
     if (active && !devicePollTimer) {

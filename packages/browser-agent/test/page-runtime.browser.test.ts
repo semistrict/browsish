@@ -420,6 +420,51 @@ describe("page runtime & on-page visual indicator", () => {
     await page.close();
   });
 
+  it("ticks the top bar relative age every second, then every minute, until expiry", async () => {
+    const page = await browser.newPage();
+    await page.clock.install({ time: 1_700_000_000_000 });
+    await page.setContent("<!doctype html><title>Ticker</title>");
+    await page.evaluate(() => {
+      const attach = Element.prototype.attachShadow;
+      Element.prototype.attachShadow = function () {
+        return attach.call(this, { mode: "open" });
+      };
+    });
+    await page.addScriptTag({ content: runtimeJs });
+
+    const barState = () =>
+      page.evaluate(() => {
+        const sr = document.querySelector("[data-loopin-overlay]")?.shadowRoot;
+        const bar = sr?.querySelector<HTMLElement>(".top-bar");
+        return {
+          visible: bar?.dataset.visible,
+          text: sr?.querySelector(".bar-status")?.textContent,
+        };
+      });
+
+    await page.evaluate(() => {
+      window.__loopin!.syncRecent("mutation", Date.now() - 32_000, 'Clicking "Send"', false);
+    });
+    expect(await barState()).toEqual({ visible: "true", text: "Interacted 32s ago" });
+
+    await page.clock.runFor(1_000);
+    expect(await barState()).toEqual({ visible: "true", text: "Interacted 33s ago" });
+
+    await page.clock.runFor(1_000);
+    expect(await barState()).toEqual({ visible: "true", text: "Interacted 34s ago" });
+
+    await page.clock.runFor(26_000);
+    expect(await barState()).toEqual({ visible: "true", text: "Interacted 1m ago" });
+
+    await page.clock.runFor(60_000);
+    expect(await barState()).toEqual({ visible: "true", text: "Interacted 2m ago" });
+
+    await page.clock.runFor(60_000);
+    expect(await barState()).toEqual({ visible: "false", text: "Interacted 2m ago" });
+
+    await page.close();
+  });
+
   it("settles a glide that a newer glide interrupts, and leaves the cursor upright on its target", async () => {
     const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
     await page.setContent(`

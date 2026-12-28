@@ -169,8 +169,16 @@ const CONTENT_TYPES: Record<string, string> = {
   ".png": "image/png",
 };
 
-async function openPopup(scenario: Scenario, colorScheme: "light" | "dark", name: string): Promise<Page> {
+async function openPopup(
+  scenario: Scenario,
+  colorScheme: "light" | "dark",
+  name: string,
+  options?: { clockTime?: number },
+): Promise<Page> {
   const page = await browser.newPage({ viewport: { width: 320, height: 200 }, colorScheme });
+  if (options?.clockTime !== undefined) {
+    await page.clock.install({ time: options.clockTime });
+  }
   await page.route(`${ORIGIN}/**`, (route) => {
     const path = new URL(route.request().url()).pathname;
     const file = join(outDir, path === "/" ? "index.html" : path);
@@ -524,6 +532,69 @@ describe("popup", () => {
       "Viewed just now · dashboard.stripe.com",
     );
     expect(await page.locator("#others-list .status-query").count()).toBe(1);
+    await page.close();
+  });
+
+  it("refreshes relative activity ages live while the popup stays open", async () => {
+    const baseTime = 1_700_000_000_000;
+    const page = await openPopup(
+      {
+        activeTab: ACTIVE_TAB,
+        state: snapshot({
+          attachedTabs: [
+            {
+              tabId: 11,
+              windowId: 1,
+              url: ACTIVE_TAB.url,
+              title: ACTIVE_TAB.title,
+              activeTabGranted: true,
+              activity: {
+                lastMutationAt: baseTime - 32_000,
+                lastCommandAt: baseTime - 32_000,
+                lastCommandKind: "mutation",
+                lastCommandLabel: 'Clicking "Send"',
+              },
+            },
+            {
+              ...STRIPE,
+              activity: {
+                lastQueryAt: baseTime - 8_000,
+                lastCommandAt: baseTime - 8_000,
+                lastCommandKind: "query",
+                lastCommandLabel: "Reading page",
+              },
+            },
+          ],
+        }),
+      },
+      "light",
+      "activity-live-age",
+      { clockTime: baseTime },
+    );
+
+    expect(await page.locator("#current-sub").textContent()).toBe("Interacted 32s ago · app.acme.dev");
+    expect(await page.locator("#others-list .row-sub").first().textContent()).toBe(
+      "Viewed just now · dashboard.stripe.com",
+    );
+
+    await page.clock.runFor(1_000);
+    expect(await page.locator("#current-sub").textContent()).toBe("Interacted 33s ago · app.acme.dev");
+    expect(await page.locator("#others-list .row-sub").first().textContent()).toBe(
+      "Viewed just now · dashboard.stripe.com",
+    );
+
+    await page.clock.runFor(1_000);
+    expect(await page.locator("#current-sub").textContent()).toBe("Interacted 34s ago · app.acme.dev");
+    expect(await page.locator("#others-list .row-sub").first().textContent()).toBe(
+      "Viewed 10s ago · dashboard.stripe.com",
+    );
+
+    await page.clock.runFor(146_000);
+    expect(await page.locator("#current-sub").textContent()).toBe("Live · app.acme.dev");
+    expect(await page.locator("#others-list .row-sub").first().textContent()).toBe(
+      "Viewed 2m ago · dashboard.stripe.com",
+    );
+
     await page.close();
   });
 

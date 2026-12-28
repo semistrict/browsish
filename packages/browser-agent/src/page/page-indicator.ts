@@ -3,6 +3,7 @@ import {
   type TabActivity,
   describeRecentActivity,
   getRecentActivityKind,
+  nextRelativeAgeChangeMs,
   recordCommandActivity,
   RECENT_ACTIVITY_WINDOW_MS,
 } from "../state/activity";
@@ -38,7 +39,6 @@ const CURSOR_LINGER_MS = 10_000;
 const CURSOR_BUSY_MS = 1_400;
 const HIGHLIGHT_MS = 1_100;
 const GLOW_SETTLE_MS = 950;
-const AGE_REFRESH_MS = 15_000;
 const FAREWELL_MS = 8_000;
 
 const GLIDE_MIN_MS = 60;
@@ -196,6 +196,7 @@ const STYLES = `
 .bar-status {
   color: rgba(248, 250, 252, 0.88);
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -586,7 +587,8 @@ export function createPageIndicator(
   let calmTimer: ReturnType<typeof setTimeout> | null = null;
   let highlightTimer: ReturnType<typeof setTimeout> | null = null;
   let glowTimer: ReturnType<typeof setTimeout> | null = null;
-  let barTimer: ReturnType<typeof setInterval> | null = null;
+  let barTimer: ReturnType<typeof setTimeout> | null = null;
+  let watchingVisibility = false;
 
   const ensureMounted = (): boolean => {
     if (typeof document === "undefined" || !document.documentElement) return false;
@@ -756,34 +758,68 @@ export function createPageIndicator(
    * \"Save\""); afterwards they summarize it ("Interacted just now") so a finished action never
    * reads as still happening; once the agent marks itself done they show its summary.
    */
-  const currentStatus = (now: number): { kind: ActivityKind; text: string } | null => {
+  const currentStatus = (
+    now: number,
+  ): { kind: ActivityKind; text: string; nextRefreshMs: number | null } | null => {
     if (motion === "busy" && recent.lastCommandKind && recent.lastCommandLabel) {
-      return { kind: recent.lastCommandKind, text: recent.lastCommandLabel };
+      return { kind: recent.lastCommandKind, text: recent.lastCommandLabel, nextRefreshMs: null };
     }
     const latest = getRecentActivityKind(recent, now, RECENT_ACTIVITY_WINDOW_MS);
     if (!latest) return null;
     // Short scripts may finish before the first paint. Keep the description until
     // the next action or the normal recent-activity timeout, without a busy animation.
     if (recent.hasScriptDescription && recent.lastCommandLabel) {
-      return { kind: latest.kind, text: `Script · ${recent.lastCommandLabel}` };
+      return {
+        kind: latest.kind,
+        text: `Script · ${recent.lastCommandLabel}`,
+        nextRefreshMs: Math.max(1, latest.at + RECENT_ACTIVITY_WINDOW_MS - now),
+      };
     }
     if (latest.kind === "done") {
-      return { kind: "done", text: `✓ ${recent.lastCommandLabel || "Done"}` };
+      return {
+        kind: "done",
+        text: `✓ ${recent.lastCommandLabel || "Done"}`,
+        nextRefreshMs: Math.max(1, latest.at + RECENT_ACTIVITY_WINDOW_MS - now),
+      };
     }
-    return { kind: latest.kind, text: describeRecentActivity(latest.kind, now - latest.at) };
+    return {
+      kind: latest.kind,
+      text: describeRecentActivity(latest.kind, now - latest.at),
+      nextRefreshMs: nextRelativeAgeChangeMs(latest.at, now, RECENT_ACTIVITY_WINDOW_MS),
+    };
+  };
+
+  const clearBarTimer = () => {
+    if (barTimer !== null) {
+      clearTimeout(barTimer);
+      barTimer = null;
+    }
+  };
+
+  const onVisibilityChange = () => {
+    if (document.visibilityState === "visible") renderStatus();
+  };
+
+  const setVisibilityWatch = (active: boolean) => {
+    if (active === watchingVisibility || typeof document === "undefined") return;
+    watchingVisibility = active;
+    if (active) document.addEventListener("visibilitychange", onVisibilityChange);
+    else document.removeEventListener("visibilitychange", onVisibilityChange);
   };
 
   const renderStatus = () => {
+    clearBarTimer();
+    if (!host?.isConnected) {
+      setVisibilityWatch(false);
+      return;
+    }
     const status = currentStatus(Date.now());
     if (!status) {
       if (topBar) {
         topBar.dataset.active = "false";
         topBar.dataset.visible = "false";
       }
-      if (barTimer !== null) {
-        clearInterval(barTimer);
-        barTimer = null;
-      }
+      setVisibilityWatch(false);
       return;
     }
     if (pillText) pillText.textContent = status.text;
@@ -793,11 +829,12 @@ export function createPageIndicator(
       topBar.dataset.visible = "true";
       barStatus.textContent = status.text;
     }
-  };
-
-  const ensureBarTicker = () => {
-    if (barTimer !== null) return;
-    barTimer = setInterval(renderStatus, AGE_REFRESH_MS);
+    if (status.nextRefreshMs !== null && (topBar !== null || motion !== "off")) {
+      barTimer = setTimeout(renderStatus, status.nextRefreshMs);
+      setVisibilityWatch(true);
+    } else {
+      setVisibilityWatch(false);
+    }
   };
 
   const clearActionTimers = () => {
@@ -845,7 +882,6 @@ export function createPageIndicator(
     if (!root || !cursorWrap) return;
     clearActionTimers();
     recent = recordCommandActivity(recent, kind, label, Date.now(), hasScriptDescription);
-    ensureBarTicker();
     root.dataset.kind = kind;
     cursorWrap.dataset.visible = "true";
   };
@@ -966,7 +1002,6 @@ export function createPageIndicator(
       if (state.at > (recent.lastCommandAt ?? 0)) {
         recent = recordCommandActivity(recent, state.kind, state.label ?? "", state.at, state.hasScriptDescription);
       }
-      ensureBarTicker();
       renderStatus();
     },
 
@@ -982,10 +1017,8 @@ export function createPageIndicator(
         clearTimeout(highlightTimer);
         highlightTimer = null;
       }
-      if (barTimer !== null) {
-        clearInterval(barTimer);
-        barTimer = null;
-      }
+      clearBarTimer();
+      setVisibilityWatch(false);
       activeHold = false;
       if (host) {
         host.remove();

@@ -7,6 +7,7 @@ import {
   getGlobalVisualState,
   getTabVisualState,
   nextActivityExpiryDelayMs,
+  nextRelativeAgeChangeMs,
   recordCommandActivity,
   type InFlightActivity,
 } from "../src/state/activity";
@@ -169,6 +170,19 @@ describe("activity classification and toolbar state", () => {
     expect(describeRecentActivity("mutation", 3_000)).toBe("Interacted just now");
     expect(describeRecentActivity("mutation", 15_000)).toBe("Interacted 15s ago");
     expect(describeRecentActivity("query", 125_000)).toBe("Viewed 2m ago");
+  });
+
+  it("schedules exact relative-age transitions across just-now, seconds, minutes, and expiry", () => {
+    expect(nextRelativeAgeChangeMs(BASE_TIME, BASE_TIME)).toBe(10_000);
+    expect(nextRelativeAgeChangeMs(BASE_TIME, BASE_TIME + 9_250)).toBe(750);
+    expect(nextRelativeAgeChangeMs(BASE_TIME, BASE_TIME + 10_000)).toBe(1_000);
+    expect(nextRelativeAgeChangeMs(BASE_TIME, BASE_TIME + 32_400)).toBe(600);
+    expect(nextRelativeAgeChangeMs(BASE_TIME, BASE_TIME + 59_100)).toBe(900);
+    expect(nextRelativeAgeChangeMs(BASE_TIME, BASE_TIME + 60_000)).toBe(60_000);
+    expect(nextRelativeAgeChangeMs(BASE_TIME, BASE_TIME + 75_000)).toBe(45_000);
+    expect(nextRelativeAgeChangeMs(BASE_TIME, BASE_TIME + 120_000)).toBe(60_000);
+    expect(nextRelativeAgeChangeMs(BASE_TIME, BASE_TIME + RECENT_ACTIVITY_WINDOW_MS)).toBeNull();
+    expect(nextRelativeAgeChangeMs(BASE_TIME, BASE_TIME + 2_000, 5_000)).toBe(3_000);
   });
 
   it("shows a green DONE once the agent marks itself done, until its next command", () => {

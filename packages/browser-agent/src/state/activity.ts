@@ -150,6 +150,24 @@ export function formatRelativeAge(ageMs: number): string {
 }
 
 /**
+ * Milliseconds until `formatRelativeAge(now - at)` changes or the recent-activity window lapses,
+ * or `null` once expired. Schedules exact transitions ("just now" → 10s, every second up to 59s,
+ * every minute thereafter, then expiry) instead of polling on a coarse fixed interval.
+ */
+export function nextRelativeAgeChangeMs(
+  at: number,
+  now: number,
+  windowMs = RECENT_ACTIVITY_WINDOW_MS,
+): number | null {
+  const ageMs = now - at;
+  if (ageMs >= windowMs) return null;
+  const remaining = windowMs - ageMs;
+  if (ageMs < JUST_NOW_MS) return Math.min(JUST_NOW_MS - ageMs, remaining);
+  if (ageMs < 60_000) return Math.min(1_000 - (ageMs % 1_000), remaining);
+  return Math.min(60_000 - (ageMs % 60_000), remaining);
+}
+
+/**
  * Plain-language wording and colors for each activity kind. "query"/"mutation" are internal
  * terms; users see "viewed" (the agent only looked), "interacted" (it clicked, typed, navigated or
  * ran a script) and "finished" (it said it is done).

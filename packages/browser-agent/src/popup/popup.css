@@ -461,16 +461,19 @@ button.row-text:hover .row-title {
 .status-query {
   color: var(--query-text);
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
 }
 
 .status-mutation {
   color: var(--mutation-text);
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
 }
 
 .status-done {
   color: var(--done-text);
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
 }
 
 .inline-action {
