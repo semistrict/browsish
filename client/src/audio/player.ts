@@ -17,7 +17,7 @@ export interface AudioStats {
 // then builds up exactly the reserve needed to cover another stall of that size.
 // Only abandon a run once it would be almost a second behind live playback.
 const STARTUP_SECONDS = 0.12;
-const RESUME_SECONDS = 0.10;
+const MAX_RESUME_SECONDS = 0.1;
 const MAX_QUEUE_SECONDS = 0.96;
 
 export class BvsAudioPlayer {
@@ -153,7 +153,10 @@ export class BvsAudioPlayer {
       // A new run after the sender's silence gate closed isn't network starvation.
       const continuous = Math.abs(timestampUs - timeline.nextUs) < 200_000;
       if (continuous) this.underruns++;
-      scheduled = now + (continuous ? RESUME_SECONDS : STARTUP_SECONDS);
+      // Don't turn a single late render quantum into a full restart. Leave
+      // several quanta for the device, then scale the reserve with the miss.
+      const reserve = Math.min(MAX_RESUME_SECONDS, Math.max(0.008, now - scheduled));
+      scheduled = now + (continuous ? reserve : STARTUP_SECONDS);
     }
     if (scheduled - now > MAX_QUEUE_SECONDS) {
       // Stop any already-queued buffers for this stream before jumping the playhead

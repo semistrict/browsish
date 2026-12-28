@@ -71,3 +71,12 @@ test("400 ms of audio delivered together builds reserve instead of canceling spe
     if (i > 1) assert.ok(Math.abs(source.at - scheduled[i - 1].at - 0.02) < 1e-6);
   }
 });
+
+test("a packet one millisecond late doesn't cause a full rebuffer", (t) => {
+  const { packet } = playback(t);
+  const first = packet(0);
+  const resumed = packet(141);
+  assert.ok(resumed.at >= 0.141);
+  assert.ok(resumed.at - (first.at + 0.02) < 0.015);
+  assert.ok(Math.abs(packet(161).at - resumed.at - 0.02) < 1e-6);
+});
