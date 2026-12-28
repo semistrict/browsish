@@ -3718,7 +3718,16 @@
         <button id="btn-fwd" class="nav-btn" title="Forward" aria-label="Forward" disabled>&#8594;</button>
         <button id="btn-reload" class="nav-btn" title="Reload" aria-label="Reload"><span>&#8635;</span></button>
         <form id="url-form" role="search">
-          <input id="url-input" type="text" value="browsish://demo" aria-label="Address bar" spellcheck="false" />
+          <input
+            id="url-input"
+            type="text"
+            inputmode="url"
+            autocomplete="off"
+            data-1p-ignore
+            value="browsish://demo"
+            aria-label="Address bar"
+            spellcheck="false"
+          />
         </form>
         <div id="ext-strip" aria-label="Installed Chrome extensions"></div>
         <button id="btn-report" type="button" title="Saw something wrong? Report it with a replay of the last few seconds (Alt+B)" aria-label="Report what you just saw">
@@ -3908,6 +3917,7 @@
               inputmode="url"
               enterkeyhint="go"
               autocomplete="off"
+              data-1p-ignore
               autocapitalize="none"
               autocorrect="off"
               spellcheck="false"

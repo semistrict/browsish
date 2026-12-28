@@ -391,7 +391,7 @@ export async function startMcpClient(browser, outputDir) {
  * person would. `open` opens a client URL and returns its Playwright page once connected.
  */
 export async function startViewerBrowser(launch) {
-  const { default: playwright } = await importFromMcp("playwright");
+  const { default: playwright } = await importFromMcp("playwright-core");
   const outer = await startBrowsish(launch);
   let browser;
   const opened = new Set();

@@ -3,7 +3,7 @@
 //   - an extension's keyboard shortcut runs its command, ahead of the client's own shortcuts;
 //   - the client keeps the shortcuts no extension has.
 //
-// Usage (needs `npm install` in deploy/cloudflare/container/mcp, for Playwright):
+// Usage (needs Playwright in deploy/cloudflare/container/mcp):
 //   node tests/e2e/test_keyboard.mjs --bin target/release/browsish-chrome/browsish
 
 import assert from "node:assert/strict";
@@ -17,6 +17,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const { values: opts } = parseArgs({
   options: {
     bin: { type: "string" },
+    "client-dir": { type: "string" },
     port: { type: "string", default: "4875" },
     "cdp-port": { type: "string", default: "9345" },
     "viewer-port": { type: "string", default: "4876" },
@@ -27,7 +28,9 @@ assert.ok(opts.bin, "pass --bin");
 
 const site = await startFixtureServer();
 const siteUrl = `http://127.0.0.1:${site.address().port}/`;
-const inner = await startBrowsish({ bin: opts.bin, port: opts.port, cdpPort: opts["cdp-port"] });
+const inner = await startBrowsish({
+  bin: opts.bin, port: opts.port, cdpPort: opts["cdp-port"], clientDir: opts["client-dir"],
+});
 const viewers = await startViewerBrowser({
   bin: opts.bin,
   port: opts["viewer-port"],
@@ -70,6 +73,15 @@ try {
   console.log("3. Ctrl+L still goes to the address bar");
   await viewer.keyboard.press("Control+L");
   await waitForValue("the address bar", () => focused(), "url-input");
+
+  console.log("4. Address bars opt out of 1Password and Enter still navigates");
+  for (const id of ["url-input", "m-url-input"]) {
+    assert.ok(await viewer.locator(`#${id}`).evaluate((field) => field.hasAttribute("data-1p-ignore")), id);
+  }
+  const destination = siteUrl + "?address-bar";
+  await viewer.fill("#url-input", destination);
+  await viewer.keyboard.press("Enter");
+  await waitForValue("the destination", () => inPage("location.href"), destination);
 
   console.log("PASS keyboard e2e");
 } catch (err) {
