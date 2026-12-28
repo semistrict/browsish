@@ -17,6 +17,21 @@ export const RUNTIME_CAPACITY_BYTES = 8 * 1024 ** 3;
 /** Boots of a new version before it is recorded: the first records boot evidence. */
 export const RUNTIME_WARMUP_BOOTS = 2;
 
+/** The server can be healthy while its unprivileged process cannot read the web client. */
+export async function checkRuntimeClient(get: (path: string) => Promise<Response>): Promise<void> {
+  const page = await get("/");
+  if (!page.ok) throw new Error(`Browser page returned HTTP ${page.status}`);
+  const html = await page.text();
+  const script = html.match(/<script\b[^>]*\bsrc=["']\.?(\/assets\/[\w.-]+\.js)["']/i)?.[1];
+  if (!script || !html.includes("<canvas")) throw new Error("Browser page is missing its viewer");
+  const bundle = await get(script);
+  if (!bundle.ok || !bundle.headers.get("content-type")?.includes("javascript")) {
+    await bundle.body?.cancel();
+    throw new Error(`Browser script ${script} unavailable (HTTP ${bundle.status})`);
+  }
+  if (!(await bundle.arrayBuffer()).byteLength) throw new Error(`Browser script ${script} is empty`);
+}
+
 /**
  * How long a warm-up boot keeps running from its start: past cladefs's 15 s boot evidence window
  * (which opens when the fork is mounted), so that the whole window is recorded.

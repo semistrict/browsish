@@ -181,6 +181,8 @@ else
   echo "==> No BROWSISH_PROVISIONING_PROFILE set; signing without restricted Apple browser entitlements (Touch ID fallback active)."
 fi
 
+# The installed app must be usable by accounts other than the packager.
+chmod -R a+rX "${APP_BUNDLE}"
 echo "==> Signing ${APP_BUNDLE} with hardened runtime..."
 if [[ ${#CODESIGN_ENTITLEMENTS_ARGS[@]} -gt 0 ]]; then
   codesign --force --deep --options runtime --timestamp \

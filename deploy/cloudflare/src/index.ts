@@ -212,6 +212,7 @@ import {
   parseStoredRecord,
   readRuntimeRecord,
   RUNTIME_IMPORT_ATTEMPTS,
+  checkRuntimeClient,
   RUNTIME_IMPORTER_ID,
   RUNTIME_RETRY_DELAY_MS,
   RUNTIME_WARMUP_BOOTS,
@@ -1406,6 +1407,10 @@ export class BrowsishContainer extends DurableObject<Env> {
     try {
       await this.waitForHealthz(COLD_BOOT_READY_TIMEOUT_MS);
       const healthzMs = Date.now() - t0;
+      const port = container.getTcpPort(BROWSISH_PORT);
+      await checkRuntimeClient((path) => port.fetch(`http://container${path}`, {
+        signal: AbortSignal.timeout(10_000),
+      }));
       const timing = await new RuntimeCommands(container).timing();
       const hold = t0 + RUNTIME_WARMUP_HOLD_MS - Date.now();
       if (hold > 0) await scheduler.wait(hold);

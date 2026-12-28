@@ -22,7 +22,10 @@ ADD --checksum=sha256:676611bd3d20e4180465146885a71ab03e2e0735de0d1b5a42fdc3a03e
   https://github.com/semistrict/cladefs/releases/download/cladefs-6f738b4e/cladefsctl-linux-amd64 \
   /out/cladefs/cladefsctl
 COPY bin/browsish-chrome/ /out/browsish/
+# A release built with umask 077 can contain root-only pages and assets.
+# Chrome and the embedded web server run as browsish.
 RUN chmod +x /out/tools/* /out/cladefs/* /out/browsish/chrome /out/browsish/chrome_crashpad_handler \
+  && chmod -R a+rX /out/browsish \
   && strip-elf /out/tools && strip-elf /out/cladefs && strip-elf /out/browsish
 
 FROM --platform=linux/amd64 debian:trixie-slim
@@ -87,6 +90,7 @@ COPY container/native-messaging-hosts/ /etc/chromium/native-messaging-hosts/
 COPY --from=binaries /out/cladefs/ /usr/local/bin/
 
 RUN chmod +x /usr/local/bin/browsish-exitd /usr/local/bin/browsish-nm-bridge \
+  && chmod -R a+rX /opt/browsish-loopin-ext \
   && ln -sf /opt/browsish/chrome /usr/local/bin/browsish \
   && mkdir -p /usr/local/lib/browsish-nm \
   && for h in com.semistrict.browsish.webauthn com.apple.passwordmanager com.1password.1password com.8bit.bitwarden org.keepassxc.keepassxc_browser; do \
@@ -97,6 +101,13 @@ COPY --chmod=0755 container/entrypoint.sh /usr/local/bin/browsish-entrypoint
 COPY --chmod=0755 container/browsish-ctl /usr/local/bin/browsish-ctl
 COPY --chmod=0755 container/browsish-volume /usr/local/bin/browsish-volume
 COPY --chmod=0755 container/browsish-runtime /usr/local/bin/browsish-runtime
+
+USER browsish
+RUN test -r /opt/browsish/client-dist/index.html \
+  && test -r /opt/browsish-loopin-ext/manifest.json \
+  && find /opt/browsish/client-dist /opt/browsish-loopin-ext ! -readable -print > /tmp/unreadable \
+  && test ! -s /tmp/unreadable && rm /tmp/unreadable
+USER root
 
 EXPOSE 4747 4748 4749
 

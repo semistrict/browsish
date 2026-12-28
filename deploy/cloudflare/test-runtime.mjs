@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  checkRuntimeClient,
   importAction,
   parseImportOutput,
   parseStoredJob,
@@ -12,6 +13,21 @@ import {
   runtimeRecordKey,
   runtimeStatusOf,
 } from "./src/runtime.ts";
+
+test("warm-up requires the browser page and its actual viewer script", async () => {
+  const html = '<script type="module" src="./assets/main-abc.js"></script><canvas></canvas>';
+  const js = (body) => new Response(body, { headers: { "content-type": "text/javascript" } });
+  const probe = (asset) => checkRuntimeClient(async (path) => {
+    if (path === "/") return new Response(html);
+    assert.equal(path, "/assets/main-abc.js");
+    return asset;
+  });
+  await assert.rejects(checkRuntimeClient(async () => new Response(null, { status: 404 })), /page.*404/);
+  await assert.rejects(probe(new Response(null, { status: 404 })), /script.*404/);
+  await assert.rejects(probe(new Response(html)), /script.*unavailable/);
+  await assert.rejects(probe(js("")), /empty/);
+  await probe(js("startViewer()"));
+});
 
 const IMAGE = "registry.cloudflare.com/acct/browsish-container-browsish:abc";
 const record = {
