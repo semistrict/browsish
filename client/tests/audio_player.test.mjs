@@ -1,37 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { BvsAudioPlayer } from "../src/audio/player.ts";
-
-function playback(t) {
-  let now = 0;
-  const scheduled = [];
-  globalThis.AudioContext = class {
-    state = "running";
-    get currentTime() { return now; }
-    createBuffer(_, frames, hz) {
-      return { duration: frames / hz, getChannelData: () => new Float32Array(frames) };
-    }
-    createBufferSource() {
-      return {
-        connect() {},
-        disconnect() {},
-        start(at) { scheduled.push(this); this.at = at; },
-        stop() { this.stopped = true; },
-      };
-    }
-  };
-  t.after(() => { delete globalThis.AudioContext; });
-  const player = new BvsAudioPlayer();
-  player.unlock();
-  return {
-    packet(arrivalMs, id = 1) {
-      now = arrivalMs / 1000;
-      player.enqueue(id, 0, 48000, 1, BigInt(scheduled.length * 20000), new Uint8Array(960 * 4));
-      return scheduled.at(-1);
-    },
-    scheduled,
-  };
-}
+import { playback } from "./helpers/audio_playback.mjs";
 
 test("20 ms packets bunched behind video play continuously on the audio clock", (t) => {
   const { packet, scheduled } = playback(t);

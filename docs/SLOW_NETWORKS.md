@@ -41,6 +41,29 @@ Times mean something only on a host with CPU to spare: use `hotbed run --bench`.
 served late is marked `LATE`, tried again, and counted at the end. The bytes sent are right on any
 host.
 
+## Deterministic playback reproductions
+
+From the repo root with Node 26, run all four cases or select one by name.
+No browser, network, build, or external recording is required.
+
+```bash
+node --test tests/slow_net/replay.mjs
+node --test --test-name-pattern="Magnets" tests/slow_net/replay.mjs
+```
+
+These are opt-in regression tests with assertions for correct playback.
+They exit nonzero while the corresponding failures remain.
+Move each case into the regular client suite when its fix lands.
+
+- **Magnets** checks that two long delivery stalls followed by bursts do not erase queued speech.
+- **Game Boy embed** and **Me at the zoo** allow one initial rebuffer, then check for gaps and overlaps with less than half a second of queued sound.
+- **Buffered probe** checks that a 192 KiB response delivered in one 1.1 ms burst during a 791 ms request cannot raise the speed reported to the remote browser above the preceding measured rate.
+
+The audio cases replay timing only from the December 28, 2026 Browsish recordings.
+They send synthetic 20 ms PCM packets through the real player at the recorded audio clock times and report gaps between surviving sources.
+The recordings start at different points in playback, so each selected interval starts with an empty queue and gap durations can differ from the original.
+This isolates scheduling after decoding and cannot identify what delayed the packets upstream or reproduce a video decoder freeze.
+
 ## Media playback
 
 A player inside a cross-origin iframe times uncached segment downloads from a local origin.
