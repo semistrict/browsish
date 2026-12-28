@@ -56,6 +56,14 @@ export class Downlink {
   private connected = false;
   private measuredAt = -Infinity;
   kbps = 0;
+  private firstByteMs = 0;
+
+  // WebKit has no Network Information API. Time to the probe headers is
+  // a rough upper bound there, including any edge and server delay.
+  get roundTripMs(): number {
+    const connection = (navigator as Navigator & { connection?: { rtt?: number } }).connection;
+    return connection?.rtt || this.firstByteMs;
+  }
 
   private readonly url: string;
   private readonly report: (kbps: number) => void;
@@ -95,8 +103,10 @@ export class Downlink {
     try {
       const requestedAt = performance.now();
       const res = await fetch(this.url, { signal: ctrl.signal, cache: "no-store", priority: "low" });
+      const firstByteMs = performance.now() - requestedAt;
       const kbps = await measureDownlink(res, () => performance.now(), requestedAt);
       if (ctrl.signal.aborted) return;
+      this.firstByteMs = firstByteMs;
       this.measuredAt = performance.now();
       // Ignore small fluctuations. Changing the remote network conditions resets the
       // player's estimate and can interrupt a transfer already in progress.

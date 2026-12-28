@@ -71,3 +71,19 @@ test("after a long stall only sustained silence can shorten the recovery queue",
     if (i > 2) assert.ok(Math.abs(source.at - scheduled[i - 1].at - scheduled[i - 1].duration) < 1e-6);
   }
 });
+
+test("a second clip inherits recent delivery jitter, then returns to fast startup", (t) => {
+  const { packet } = playback(t, 750);
+  for (let stream = 1; stream <= 2; stream++) {
+    const base = (stream - 1) * 2000;
+    const first = packet(base, stream);
+    for (let i = 1; i < 60; i++) {
+      const at = i < 4 ? i * 20 : Math.max(i * 20, 660);
+      const source = packet(base + at, stream);
+      if (stream === 2) {
+        assert.ok(Math.abs(source.at - first.at - i * 0.02) < 1e-6, "a known burst should not interrupt the next clip");
+      }
+    }
+  }
+  assert.ok(packet(90_000, 3).at <= 90.15, "old jitter must expire");
+});

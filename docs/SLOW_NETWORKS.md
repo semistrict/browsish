@@ -43,7 +43,7 @@ host.
 
 ## Deterministic playback reproductions
 
-From the repo root with Node 26, run all four cases or select one by name.
+From the repo root with Node 26, run all five cases or select one by name.
 No browser, network, build, or external recording is required.
 
 ```bash
@@ -55,6 +55,7 @@ The regular client test suite runs these same cases via `client/tests/playback_r
 
 - **Magnets** checks that two long delivery stalls followed by bursts preserve all speech with at most one rebuffer.
 - **Game Boy embed** and **Me at the zoo** allow one initial rebuffer, then check for gaps and overlaps with less than half a second of queued sound.
+- **Distant viewer** replays another 21 seconds of Magnets at a measured 750 ms round trip and checks that the first recovery covers the remaining bursts.
 - **Buffered probe** checks that a 192 KiB response delivered in one 1.1 ms burst during a 791 ms request cannot raise the speed reported to the remote browser above the preceding measured rate.
 
 The audio cases replay timing only from the December 28, 2026 Browsish recordings.

@@ -18,14 +18,16 @@ export interface AudioStats {
 const STARTUP_SECONDS = 0.12;
 const REBUFFER_SECONDS = 0.2;
 const RECOVERY_TARGET_SECONDS = 0.4;
+const MAX_RESERVE_SECONDS = 0.75;
 const MAX_QUEUE_SECONDS = 0.96;
 const MAX_RECOVERY_SECONDS = 1.4;
 
 interface Timeline {
   end: number;
   nextUs: number;
+  expectedArrival: number;
   established: boolean;
-  // How far starvation has shifted playback from the original sample clock.
+  // Extra delay from buffering beyond the initial startup window.
   // This much of a catch-up burst is expected, subject to an absolute bound.
   shift: number;
   silence: number;
@@ -58,6 +60,16 @@ export class BvsAudioPlayer {
   private lastSampleRate = 0;
   private lastChannels = 0;
   private lastChunkAtMs = Number.NEGATIVE_INFINITY;
+
+  // Keep a decaying peak across clips on this viewer. The next stream
+  // shouldn't have to underrun to rediscover the same bursty connection.
+  private peakDelay = 0;
+  private peakAt = 0;
+  private readonly roundTripMs: () => number;
+
+  constructor(roundTripMs: () => number = () => 0) {
+    this.roundTripMs = roundTripMs;
+  }
 
   getStats(): AudioStats {
     return {
@@ -167,50 +179,63 @@ export class BvsAudioPlayer {
     this.scheduleBuffer(streamId, buf, ad.timestamp);
   }
 
+  private discardQueue(streamId: number): void {
+    const queued = this.activeSources.get(streamId);
+    if (!queued) return;
+    this.discardedChunks += queued.size;
+    for (const source of queued) {
+      source.stop();
+      source.disconnect();
+    }
+    queued.clear();
+  }
+
+  private recoveryReserve(timeline: Timeline, missed: number, duration: number): number {
+    if (missed < duration) return Math.max(0.008, missed);
+    if (!timeline.established) return STARTUP_SECONDS;
+    // A lost transfer can cost a round trip. After actual starvation,
+    // cover that window once, crediting time already spent waiting.
+    const target = Math.min(MAX_RESERVE_SECONDS, this.roundTripMs() / 1000);
+    const remaining = target - STARTUP_SECONDS - timeline.shift - missed;
+    return Math.max(REBUFFER_SECONDS, remaining);
+  }
+
   private scheduleBuffer(streamId: number, buf: AudioBuffer, timestampUs: number): void {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
     const timeline = this.timelines.get(streamId);
     const continuous = timeline !== undefined && Math.abs(timestampUs - timeline.nextUs) < 200_000;
-    let scheduled = timeline?.end ?? now + STARTUP_SECONDS;
-    let shift = continuous ? timeline.shift : 0;
+    // Compare arrivals with the sample clock anchored at the earliest
+    // delivery. Credit skipped sender time and forget 10 ms per second.
+    const expected = continuous
+      ? Math.min(now, timeline.expectedArrival + (timestampUs - timeline.nextUs) / 1_000_000)
+      : now;
+    const delay = Math.min(MAX_RESERVE_SECONDS, now - expected + buf.duration);
+    const recent = this.peakDelay - (now - this.peakAt) * 0.01;
+    if (delay > recent) {
+      this.peakDelay = delay;
+      this.peakAt = now;
+    }
+    const startup = Math.max(STARTUP_SECONDS, recent);
+    let scheduled = timeline?.end ?? now + startup;
+    let shift = continuous ? timeline.shift : startup - STARTUP_SECONDS;
     if (scheduled < now) {
       const missed = now - scheduled;
       if (continuous) {
         this.underruns++;
-        const reserve = missed < buf.duration
-          ? Math.max(0.008, missed)
-          : timeline.established ? REBUFFER_SECONDS : STARTUP_SECONDS;
+        const reserve = this.recoveryReserve(timeline, missed, buf.duration);
         shift += missed + reserve;
         scheduled = now + reserve;
       } else {
         // A new run after the sender's silence gate closed.
-        scheduled = now + STARTUP_SECONDS;
+        scheduled = now + startup;
       }
     }
     // The stall itself isn't a backlog. Only resync if the sender outruns
     // real time or the total delay would become excessive.
     if (scheduled - now > Math.min(MAX_QUEUE_SECONDS + shift, MAX_RECOVERY_SECONDS)) {
       shift = 0;
-      // Stop any already-queued buffers for this stream before jumping the playhead
-      // so old buffered audio never overlaps the freshly resynced stream.
-      const queued = this.activeSources.get(streamId);
-      if (queued) {
-        this.discardedChunks += queued.size;
-        for (const oldSrc of queued) {
-          try {
-            oldSrc.stop();
-          } catch {
-            // already stopped
-          }
-          try {
-            oldSrc.disconnect();
-          } catch {
-            // ignore
-          }
-        }
-        queued.clear();
-      }
+      this.discardQueue(streamId);
       scheduled = now + STARTUP_SECONDS;
     }
     // Pay back excess delay during pauses. Keep the first 80 ms intact,
@@ -247,6 +272,7 @@ export class BvsAudioPlayer {
     this.timelines.set(streamId, {
       end: scheduled + duration,
       silence,
+      expectedArrival: expected + buf.duration,
       established: continuous,
       shift,
       nextUs: timestampUs + Math.round(buf.duration * 1_000_000),

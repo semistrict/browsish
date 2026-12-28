@@ -5,10 +5,10 @@ import test from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { playback } from "../../client/tests/helpers/audio_playback.mjs";
 import { Downlink } from "../../client/src/transport/downlink.ts";
-import { gameBoy, magnets, zoo } from "./audio_timings.mjs";
+import { distant, gameBoy, magnets, zoo } from "./audio_timings.mjs";
 
-function replay(t, deltas) {
-  const { packet, scheduled, drain } = playback(t);
+function replay(t, deltas, roundTripMs) {
+  const { packet, scheduled, drain } = playback(t, roundTripMs);
   let ticks = 0;
   let maxLead = 0;
   for (const delta of deltas) {
@@ -39,6 +39,12 @@ test("Magnets: preserve speech through two stalls and the bursts that follow", t
   const { gaps, maxLead } = replay(t, magnets);
   assert.ok(gaps.length <= 1, "the second stall must fit in the recovery reserve");
   assert.ok(maxLead < 1.5, "the burst must not cause unbounded playback delay");
+});
+
+test("a distant viewer can recover through a round trip without repeatedly stopping", t => {
+  const { gaps, maxLead } = replay(t, distant, 750);
+  assert.ok(gaps.length <= 1, `repeated breaks in speech: ${gaps.join(", ")} ms`);
+  assert.ok(maxLead < 0.9, "bound recovery on distant connections");
 });
 
 for (const [name, timing] of [["Game Boy embed", gameBoy], ["Me at the zoo", zoo]]) {

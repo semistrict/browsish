@@ -1842,8 +1842,8 @@ async function boot() {
     syncViewZoom(next, vp.w * 0.5, vp.h * 0.5);
     return next;
   };
-  const audioPlayer = new BvsAudioPlayer();
   const downlink = new Downlink(`${pageBasePath()}link-probe`, (kbps) => backend.setDownlink(kbps));
+  const audioPlayer = new BvsAudioPlayer(() => downlink.roundTripMs);
   const a11yOverlay = new A11yOverlay(a11yRoot, (backendDomNodeId, action, value) => {
     backend.a11yAction(backendDomNodeId, action, value);
   });
@@ -3199,6 +3199,7 @@ async function boot() {
     }
     const target = urlInput.value.trim();
     if (!target) return;
+    audioPlayer.unlock();
     resetMpDocScroll();
     chromeAutoHide.resetForNavigation(0);
     setLoadingUi(true, true);

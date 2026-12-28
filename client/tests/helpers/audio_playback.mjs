@@ -4,7 +4,7 @@ import { BvsAudioPlayer } from "../../src/audio/player.ts";
 // Drive the real scheduler with decoded sample counts and a manual device
 // clock. Deliver ended events before the next arrival, as only outstanding
 // sources can be cut off by a later burst.
-export function playback(t) {
+export function playback(t, roundTripMs = 0) {
   let now = 0;
   const scheduled = [];
   const active = new Set();
@@ -46,7 +46,7 @@ export function playback(t) {
     if (previous) Object.defineProperty(globalThis, "AudioContext", previous);
     else delete globalThis.AudioContext;
   });
-  const player = new BvsAudioPlayer();
+  const player = new BvsAudioPlayer(() => roundTripMs);
   player.unlock();
   return {
     packet(arrivalMs, id = 1, amplitude = 0.25) {
