@@ -8,21 +8,21 @@
 # WEBGL_debug_shaders exposes.
 
 diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
-index 2e4f7f7092..73ece6612a 100644
 --- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
 +++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
 @@ -28,6 +28,7 @@
  #include <inttypes.h>
- 
+
  #include <memory>
 +#include <string_view>
  #include <utility>
- 
+
  #include "base/bit_cast.h"
-@@ -206,6 +207,24 @@ unsigned WebGLRenderingContextBase::max_active_webgl_contexts_on_worker_ = 0;
- 
+@@ -206,6 +207,24 @@
+ unsigned WebGLRenderingContextBase::max_active_webgl_contexts_on_worker_ = 0;
+
  namespace {
- 
++
 +// Browsish runs without a GPU, so WebGL renders on SwiftShader, and the
 +// unmasked renderer string would name it: an automation tell for bot
 +// detectors. Report a common Linux GPU instead. The claim keeps ANGLE's
@@ -40,11 +40,10 @@ index 2e4f7f7092..73ece6612a 100644
 +         std::string_view(renderer).find("SwiftShader") !=
 +             std::string_view::npos;
 +}
-+
- BASE_FEATURE(kWebGLDirectCompositorResourceExport,
-              base::FEATURE_ENABLED_BY_DEFAULT);
- 
-@@ -4367,6 +4386,9 @@ ScriptValue WebGLRenderingContextBase::getParameter(ScriptState* script_state,
+
+ // LINT.IfChange(WebGLANGLEImplementation)
+ enum class WebGLANGLEImplementation {
+@@ -4355,6 +4374,9 @@
        return ScriptValue::CreateNull(script_state->GetIsolate());
      case WebGLDebugRendererInfo::kUnmaskedRendererWebgl:
        if (ExtensionEnabled(kWebGLDebugRendererInfoName)) {
@@ -54,7 +53,7 @@ index 2e4f7f7092..73ece6612a 100644
          return WebGLAny(script_state,
                          String(ContextGL()->GetString(GL_RENDERER)));
        }
-@@ -4376,6 +4398,9 @@ ScriptValue WebGLRenderingContextBase::getParameter(ScriptState* script_state,
+@@ -4364,6 +4386,9 @@
        return ScriptValue::CreateNull(script_state->GetIsolate());
      case WebGLDebugRendererInfo::kUnmaskedVendorWebgl:
        if (ExtensionEnabled(kWebGLDebugRendererInfoName)) {

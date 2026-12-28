@@ -137,6 +137,10 @@ export async function startRelay({ listenHost, listenPort, serverPort, without =
       server.on("data", toViewer);
       server.write(head);
       viewer.on("data", (chunk) => cross("toServer", () => server.write(chunk)));
+      // Upgraded HTTP sockets allow half-open connections. Forward FIN even
+      // when a viewer quits without sending a WebSocket close frame.
+      viewer.on("end", () => server.end());
+      server.on("end", () => viewer.end());
       server.on("close", () => viewer.destroy());
       viewer.on("close", () => server.destroy());
     });

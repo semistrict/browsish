@@ -3,15 +3,15 @@
 diff --git a/content/browser/url_loader_factory_params_helper.cc b/content/browser/url_loader_factory_params_helper.cc
 --- a/content/browser/url_loader_factory_params_helper.cc
 +++ b/content/browser/url_loader_factory_params_helper.cc
-@@ -217,6 +217,6 @@
-           : frame->CalculateStorageKey(
-                 frame_origin, base::OptionalToPtr(isolation_info.nonce()));
+@@ -197,6 +197,6 @@
+       GetContentClient()->browser()->GetEffectiveTopFrameForPartitioning(
+           frame) != nullptr;
 -  return CreateParams(
 +  auto params = CreateParams(
        process,
        frame_origin,  // origin
        frame_origin,  // request_initiator_origin_lock
-@@ -238,4 +238,12 @@
+@@ -219,4 +219,12 @@
        renderer_accessible_http_cache_write_enabled, network_restrictions_id,
        has_effective_top_frame_for_storage_partitioning,
        frame->IsOutermostMainFrame());
@@ -24,18 +24,41 @@ diff --git a/content/browser/url_loader_factory_params_helper.cc b/content/brows
 +  }
 +  return params;
  }
-diff --git a/content/browser/worker_host/dedicated_worker_host.cc b/content/browser/worker_host/dedicated_worker_host.cc
---- a/content/browser/worker_host/dedicated_worker_host.cc
-+++ b/content/browser/worker_host/dedicated_worker_host.cc
-@@ -843,7 +843,10 @@
-   factory_params->is_outermost_main_frame = false;
-   // The DevTools target of this worker owns the network conditions that
-   // DevTools emulates for the worker's requests.
--  factory_params->devtools_throttling_profile_id = GetToken().value();
-+  // Keep a shared profile supplied by the ancestor frame, if present.
-+  if (!factory_params->devtools_throttling_profile_id) {
-+    factory_params->devtools_throttling_profile_id = GetToken().value();
-+  }
-   if (is_opaque_worker) {
-     factory_params->require_cross_site_request_for_cookies = true;
-     if (policy_container_host_ &&
+diff --git a/services/network/public/mojom/network_context.mojom b/services/network/public/mojom/network_context.mojom
+--- a/services/network/public/mojom/network_context.mojom
++++ b/services/network/public/mojom/network_context.mojom
+@@ -906,6 +906,9 @@
+   // When this factory is for a shared/service worker, null is given.
+   mojo_base.mojom.UnguessableToken? top_frame_id;
+
++  // Browser-owned throttling profile for the frame and its dedicated workers.
++  mojo_base.mojom.UnguessableToken? devtools_throttling_profile_id;
++
+   // Replaces the "internal" factory used by security features such as CORS.
+   URLLoaderFactoryOverride? factory_override;
+
+diff --git a/services/network/url_loader.cc b/services/network/url_loader.cc
+--- a/services/network/url_loader.cc
++++ b/services/network/url_loader.cc
+@@ -542,14 +542,18 @@
+   }
+   SetUpUrlRequestCallbacks(shared_dictionary_manager);
+
++  const auto& throttling_profile_id =
++      factory_params_->devtools_throttling_profile_id
++          ? factory_params_->devtools_throttling_profile_id
++          : request.throttling_profile_id;
+   throttling_token_ = network::ScopedThrottlingToken::MaybeCreate(
+-      url_request_->net_log().source().id, request.throttling_profile_id);
++      url_request_->net_log().source().id, throttling_profile_id);
+
+   // Route through isolated session's delayed sockets if one exists for
+   // this request's throttling profile and URL.
+-  if (auto handle = request.throttling_profile_id
++  if (auto handle = throttling_profile_id
+                         ? context.GetIsolatedTransactionFactory(
+-                              *request.throttling_profile_id, request.url)
++                              *throttling_profile_id, request.url)
+                         : nullptr) {
+     net::HttpTransactionFactoryOverride::Set(url_request_.get(),
+                                              std::move(handle));

@@ -17,6 +17,12 @@ export const WS_CLOSE_SESSION_CONFLICT_REASON = "browsish:session-conflict";
 export const WS_CLOSE_SESSION_TAKEN_OVER = 4014;
 export const WS_CLOSE_SESSION_TAKEN_OVER_REASON = "browsish:session-taken-over";
 
+/** A peer can report a synthetic close (e.g. 1006 on connection loss).
+ * Passing it to close() throws and leaves the other viewer connection open. */
+export function safeCloseCode(code: number): number {
+  return code >= 3000 && code <= 4999 ? code : 1000;
+}
+
 export type SessionJoinMode = "ask" | "takeover" | "share";
 
 const VIEWER_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;

@@ -17,6 +17,7 @@ import {
 import {
   OwnerSessionTracker,
   parseSessionJoinMode,
+  safeCloseCode,
   sanitizeViewerId,
   WS_CLOSE_SESSION_CONFLICT,
   WS_CLOSE_SESSION_TAKEN_OVER,
@@ -2377,7 +2378,7 @@ export class BrowsishContainer extends DurableObject<Env> {
     upstream.addEventListener("close", (event) => {
       releaseRwClient();
       try {
-        server.close(event.code || 1000, event.reason || "");
+        server.close(safeCloseCode(event.code), event.reason || "");
       } catch {
         // ignore
       }
@@ -2440,7 +2441,7 @@ export class BrowsishContainer extends DurableObject<Env> {
     server.addEventListener("close", (event) => {
       releaseRwClient();
       try {
-        upstream.close(event.code || 1000, event.reason || "");
+        upstream.close(safeCloseCode(event.code), event.reason || "");
       } catch {
         // ignore
       }
@@ -2517,9 +2518,6 @@ export class BrowsishContainer extends DurableObject<Env> {
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
-
-    const safeCloseCode = (code: number): number =>
-      code === 1000 || (code >= 3000 && code <= 4999) ? code : 1000;
 
     upstream.addEventListener("message", (event) => {
       try {

@@ -275,6 +275,9 @@ def main() -> int:
 
     profile_dir = tempfile.mkdtemp(prefix="browsish-e2e-profile-")
     env = os.environ.copy()
+    # Download files live under Chromium's temp directory. Don't share it
+    # with other test runs, including the network simulator running as root.
+    env["TMPDIR"] = profile_dir
     env["BROWSISH_OFFLINE"] = "1"
     env["BROWSISH_STRICT_INVARIANTS"] = "1"
 

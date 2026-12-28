@@ -1,25 +1,22 @@
 # Forward Blink cursor changes from RenderWidgetHostImpl::SetCursor
 
 diff --git a/content/browser/renderer_host/render_widget_host_impl.cc b/content/browser/renderer_host/render_widget_host_impl.cc
-index 6b63a2f..c984e85 100644
 --- a/content/browser/renderer_host/render_widget_host_impl.cc
 +++ b/content/browser/renderer_host/render_widget_host_impl.cc
 @@ -3,6 +3,9 @@
  // found in the LICENSE file.
- 
+
  #include "content/browser/renderer_host/render_widget_host_impl.h"
 +#include <atomic>
 +#include "content/browser/web_contents/web_contents_impl.h"
 +#include "content/public/browser/browsish_cursor_hook.h"
- 
+
  #include <math.h>
- 
-@@ -2420,9 +2423,22 @@ void RenderWidgetHostImpl::FilterDropData(DropData* drop_data) {
-   if (drop_data->did_originate_from_renderer) {
-     drop_data->filenames.clear();
+
+@@ -2247,7 +2250,20 @@
    }
  }
- 
+
 +namespace {
 +std::atomic<BrowsishCursorCallback> g_browsish_cursor_cb{nullptr};
 +}  // namespace
@@ -34,6 +31,6 @@ index 6b63a2f..c984e85 100644
 +      cb(wc, static_cast<int>(cursor.type()));
 +    }
 +  }
-   if (!view_) {
-     return;
+   if (view_) {
+     view_->UpdateCursor(cursor);
    }

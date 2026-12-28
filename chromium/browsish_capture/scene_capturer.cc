@@ -97,23 +97,22 @@ class PaintWorkletRecords final : public cc::ImageProvider {
   explicit PaintWorkletRecords(const cc::PaintWorkletRecordMap& records)
       : records_(records) {}
 
-  // Ordinary images draw as they do without a provider, undecoded: BvsSkCanvas sends the
-  // encoded original.
   ScopedResult GetRasterContent(const cc::DrawImage& draw_image) override {
-    sk_sp<SkImage> image = draw_image.paint_image().GetSwSkImage();
+    const auto& paint_image = draw_image.paint_image();
+    if (paint_image.IsPaintWorklet()) {
+      const auto it = records_->find(paint_image.GetPaintWorkletInput());
+      return it == records_->end() ? ScopedResult()
+                                   : ScopedResult(it->second.second);
+    }
+    // Ordinary images draw as they do without a provider, undecoded:
+    // BvsSkCanvas sends the encoded original.
+    sk_sp<SkImage> image = paint_image.GetSwSkImage();
     if (!image) return ScopedResult();
     return ScopedResult(cc::DecodedDrawImage(
         std::move(image), /*dark_mode_color_filter=*/nullptr,
         /*src_rect_offset=*/SkSize::Make(0.0f, 0.0f),
         /*scale_adjustment=*/SkSize::Make(1.0f, 1.0f),
         draw_image.filter_quality(), /*is_budgeted=*/true));
-  }
-
-  std::optional<cc::PaintRecord> GetPaintRecord(
-      const cc::PaintImage& paint_image) override {
-    if (!paint_image.IsPaintWorklet()) return std::nullopt;
-    const auto it = records_->find(paint_image.GetPaintWorkletInput());
-    return it == records_->end() ? std::nullopt : it->second.second;
   }
 
  private:

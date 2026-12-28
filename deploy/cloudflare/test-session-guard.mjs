@@ -4,10 +4,18 @@ import {
   OwnerSessionTracker,
   formatSessionConflictReason,
   parseSessionJoinMode,
+  safeCloseCode,
   sanitizeViewerId,
   WS_CLOSE_SESSION_CONFLICT,
   WS_CLOSE_SESSION_TAKEN_OVER,
 } from "@browsish/control-plane/session_guard";
+
+test("a proxy can close on viewer loss and preserve application close codes", () => {
+  for (const code of [0, 1000, 1005, 1006, 1015]) assert.equal(safeCloseCode(code), 1000);
+  for (const code of [WS_CLOSE_SESSION_CONFLICT, WS_CLOSE_SESSION_TAKEN_OVER]) {
+    assert.equal(safeCloseCode(code), code);
+  }
+});
 
 test("parseSessionJoinMode parses ask/takeover/share and defaults legacy callers to share", () => {
   assert.equal(parseSessionJoinMode("ask"), "ask");

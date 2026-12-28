@@ -1,0 +1,48 @@
+# A navigation to a protected extension detaches DevTools synchronously on
+# resume. Both the target session and the dispatching session can disappear.
+
+diff --git a/content/browser/devtools/protocol/target_handler.cc b/content/browser/devtools/protocol/target_handler.cc
+--- a/content/browser/devtools/protocol/target_handler.cc
++++ b/content/browser/devtools/protocol/target_handler.cc
+@@ -571,6 +571,8 @@
+   void ResumeIfThrottled() {
++    // Clear() may close this session. Release the worker handle on return
++    // without touching the session again.
++    auto worker_throttle = std::move(worker_throttle_);
+     if (throttle_) {
+       throttle_->Clear();
+     }
+-    worker_throttle_.reset();
+   }
+@@ -591,6 +593,10 @@
+       if (value && (method = value->FindString(kMethod)) &&
+           *method == kResumeMethod) {
++        auto weak = weak_factory_.GetWeakPtr();
+         ResumeIfThrottled();
++        if (!weak) {
++          return;
++        }
+       }
+     }
+
+@@ -686,4 +692,5 @@
+   // because a session may survive the source AutoAttacher.
+   uintptr_t auto_attacher_id_ = 0;
++  base::WeakPtrFactory<Session> weak_factory_{this};
+ };
+
+diff --git a/content/browser/devtools/devtools_session.cc b/content/browser/devtools/devtools_session.cc
+--- a/content/browser/devtools/devtools_session.cc
++++ b/content/browser/devtools/devtools_session.cc
+@@ -384,6 +384,11 @@
+                         dispatchable.Method())) {
+     if (runtime_resume_) {
++      // A resumed navigation can synchronously detach this client.
++      auto weak = weak_factory_.GetWeakPtr();
+       std::move(runtime_resume_).Run();
++      if (!weak) {
++        return;
++      }
+     }
+     if (browser_only_) {
+       DispatchProtocolMessageToClient(

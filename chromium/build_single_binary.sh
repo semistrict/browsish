@@ -210,6 +210,17 @@ elif [ -n "$CC_WRAPPER" ]; then
   echo "==> Chromium compiler cache: $CC_WRAPPER"
 fi
 
+# Chromium 162 generates LiteRT schemas that 159 ships in the source tree.
+# gen/ precedes the source in LiteRT's include path. Drop obsolete outputs
+# when switching back, or the new build picks up the wrong FlatBuffers ABI.
+litert=third_party/litert/src/tflite
+for schema in acceleration/configuration/configuration converter/schema/{schema,conversion_metadata}; do
+  header="${litert}/${schema}_generated.h"
+  if [ -f "$header" ] && [ -f "$OUT_DIR/gen/$header" ]; then
+    rm "$OUT_DIR/gen/$header"
+  fi
+done
+
 echo "==> Running gn gen $OUT_DIR"
 if [ "$CHROME_MODE" = "1" ]; then
   gn gen "$OUT_DIR" --root-target="//chrome" --root-pattern="//chrome"

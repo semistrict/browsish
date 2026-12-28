@@ -169,7 +169,6 @@ index a8aa27f..36dce04 100644
  
  #if BUILDFLAG(ENABLE_PASSTHROUGH_AUDIO_CODECS)
 diff --git a/media/audio/audio_output_device_thread_callback.h b/media/audio/audio_output_device_thread_callback.h
-index 06d92f6..f634eaf 100644
 --- a/media/audio/audio_output_device_thread_callback.h
 +++ b/media/audio/audio_output_device_thread_callback.h
 @@ -10,6 +10,7 @@
@@ -180,28 +179,28 @@ index 06d92f6..f634eaf 100644
  #include "media/audio/audio_device_stats_reporter.h"
  #include "media/audio/audio_device_thread.h"
  #include "media/base/audio_renderer_sink.h"
-@@ -25,7 +26,8 @@ class MEDIA_EXPORT AudioOutputDeviceThreadCallback
+@@ -25,7 +26,8 @@
    AudioOutputDeviceThreadCallback(
        const media::AudioParameters& audio_parameters,
        base::UnsafeSharedMemoryRegion shared_memory_region,
 -      media::AudioRendererSink::RenderCallback* render_callback);
 +      media::AudioRendererSink::RenderCallback* render_callback,
 +      const base::UnguessableToken& browsish_frame_token = {});
- 
+
    AudioOutputDeviceThreadCallback(const AudioOutputDeviceThreadCallback&) =
        delete;
-@@ -59,6 +61,7 @@ class MEDIA_EXPORT AudioOutputDeviceThreadCallback
-   const raw_ptr<media::AudioRendererSink::RenderCallback, DanglingUntriaged>
+@@ -59,6 +61,7 @@
+   raw_ptr<media::AudioRendererSink::RenderCallback, DanglingUntriaged>
        render_callback_;
    std::unique_ptr<media::AudioBus> output_bus_;
 +  const base::UnguessableToken browsish_frame_token_;
    uint64_t callback_num_ = 0;
- 
+
    // Base of the trace flow IDs shared with the audio service. See
-@@ -78,6 +81,17 @@ class MEDIA_EXPORT AudioOutputDeviceThreadCallback
+@@ -78,6 +81,17 @@
    AudioOutputBufferParametersHelper buffer_helper_;
  };
- 
+
 +using BrowsishAudioCaptureCallback =
 +    void (*)(const base::UnguessableToken& frame_token,
 +             uint32_t stream_id,
@@ -214,7 +213,7 @@ index 06d92f6..f634eaf 100644
 +    BrowsishAudioCaptureCallback cb);
 +
  }  // namespace media
- 
+
  #endif  // MEDIA_AUDIO_AUDIO_OUTPUT_DEVICE_THREAD_CALLBACK_H_
 diff --git a/third_party/blink/renderer/modules/media/audio/audio_device_factory.cc b/third_party/blink/renderer/modules/media/audio/audio_device_factory.cc
 index 9868fd3..b8066f2 100644

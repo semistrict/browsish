@@ -3,10 +3,10 @@
 diff --git a/cc/BUILD.gn b/cc/BUILD.gn
 --- a/cc/BUILD.gn
 +++ b/cc/BUILD.gn
-@@ -458,6 +458,10 @@ cc_component("cc") {
+@@ -454,6 +454,10 @@
+     "trees/layer_tree_mutator.h",
+     "trees/layer_tree_settings.cc",
      "trees/layer_tree_settings.h",
-     "trees/low_latency_decider.cc",
-     "trees/low_latency_decider.h",
 +    "browsish/bvs_fonts.cc",
 +    "browsish/bvs_fonts.h",
 +    "browsish/text_caret.cc",

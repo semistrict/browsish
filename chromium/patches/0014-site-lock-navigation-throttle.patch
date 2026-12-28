@@ -3,10 +3,10 @@
 diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
 --- a/chrome/browser/BUILD.gn
 +++ b/chrome/browser/BUILD.gn
-@@ -991,6 +991,22 @@ source_set("process_singleton_internal") {
+@@ -993,6 +993,22 @@
    public_deps = [ ":process_singleton" ]
  }
- 
+
 +source_set("browsish_site_lock") {
 +  sources = [
 +    "browsish/browsish_site_lock.cc",
@@ -26,13 +26,13 @@ diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
  source_set("core") {
    sources = [
      "about_flags.cc",
-@@ -1149,6 +1165,7 @@ source_set("core") {
+@@ -1144,6 +1160,7 @@
+     "//chrome/browser/history",
      "//chrome/browser/infobars",
      "//chrome/browser/interstitials",
-     "//chrome/browser/language",
 +    ":browsish_site_lock",
+     "//chrome/browser/language",
      "//chrome/browser/language_detection",
-     "//chrome/browser/launchpad",
      "//chrome/browser/lifetime",
 diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
 --- a/chrome/browser/chrome_content_browser_client.cc

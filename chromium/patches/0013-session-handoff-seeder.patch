@@ -3,10 +3,10 @@
 diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
 --- a/chrome/browser/BUILD.gn
 +++ b/chrome/browser/BUILD.gn
-@@ -1022,6 +1022,8 @@ source_set("core") {
+@@ -1021,6 +1021,8 @@
      "chrome_resource_bundle_helper.cc",
      "chrome_resource_bundle_helper.h",
-     "chrome_runtime_mutable_features.cc",
+     "expired_flags_list.h",
 +    "browsish/browsish_session_seeder.cc",
 +    "browsish/browsish_session_seeder.h",
      "file_select_helper.cc",
