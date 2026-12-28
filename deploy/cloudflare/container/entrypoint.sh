@@ -205,6 +205,7 @@ while [ "$SHUTTING_DOWN" -eq 0 ]; do
         XDG_CONFIG_HOME=/home/browsish/.config \
         XDG_CACHE_HOME=/home/browsish/.cache \
         LANG="${LANG:-en_US.UTF-8}" \
+        TZ="${TZ:-America/New_York}" \
         BROWSISH_ENABLE_RASTER="${BROWSISH_ENABLE_RASTER:-1}" \
         "${DEVTOOLS_ENV[@]}" \
     /usr/local/bin/browsish \
@@ -214,6 +215,7 @@ while [ "$SHUTTING_DOWN" -eq 0 ]; do
       --remote-debugging-port=9222 \
       --remote-debugging-address=127.0.0.1 \
       --enable-unsafe-swiftshader \
+      --blink-settings=primaryPointerType=4,availablePointerTypes=4,primaryHoverType=2,availableHoverTypes=2 \
       "${CLIENT_ARGS[@]}" \
       "${EXT_ARGS[@]}" \
       "${START_ARGS[@]}" \
