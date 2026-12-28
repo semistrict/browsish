@@ -72,8 +72,11 @@ The video test checks a paused frame after switching away and after connecting a
 
 ```bash
 sudo -n env "PATH=$PATH" "HOME=$HOME" node tests/slow_net/media.mjs target/release/browsish-chrome/chrome
+sudo -n env "PATH=$PATH" "HOME=$HOME" node tests/slow_net/av_sync.mjs target/release/browsish-chrome/chrome
 node tests/e2e/test_video_resume.mjs target/release/browsish-chrome/chrome client/dist
 ```
+
+To capture and replay real interactive websites (YouTube, news sites, SPAs) offline behind the same shaped link, see [SITE_CAPTURE.md](SITE_CAPTURE.md).
 
 ## What it has shown
 

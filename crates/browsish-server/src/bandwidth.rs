@@ -12,6 +12,13 @@ use crate::chrome_api::ChromeBridge;
 #[derive(Default)]
 pub(crate) struct ViewerLinks(Mutex<HashMap<u32, (u32, u32)>>);
 
+impl ViewerLinks {
+    /// Slowest measured viewer downlink across all open tabs (kbps), or 0 when unmeasured.
+    pub(crate) fn browser_kbps(&self) -> u32 {
+        rates(&self.0.lock().unwrap()).browser
+    }
+}
+
 #[derive(Default, Debug, PartialEq)]
 struct Rates {
     browser: u32,

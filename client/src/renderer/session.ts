@@ -454,6 +454,7 @@ export class RemoteSession {
       s.downlinkKbps = kbps;
       if (s.connected) s.transport.send(encodeMediaFeedback(kbps, s.supportedVideoCodecs));
     },
+    setAudioSync: (s, clock) => s.renderer.setAudioSync(clock),
     setNetProfile: (s, id) => s.setNetProfile(id),
     pointer: (s, kind, button, x, y, mods) => s.pointer(kind, button, x, y, mods),
     wheel: (s, x, y, dx, dy) => s.wheel(x, y, dx, dy),
@@ -575,6 +576,7 @@ export class RemoteSession {
             sampleRate: msg.sampleRate,
             channels: msg.channels,
             timestampUs: msg.timestampUs,
+            serverTimeUs: msg.serverTimeUs,
             data,
           },
           [data.buffer],

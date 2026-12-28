@@ -1843,7 +1843,10 @@ async function boot() {
     return next;
   };
   const downlink = new Downlink(`${pageBasePath()}link-probe`, (kbps) => backend.setDownlink(kbps));
-  const audioPlayer = new BvsAudioPlayer(() => downlink.roundTripMs);
+  const audioPlayer = new BvsAudioPlayer(
+    () => downlink.roundTripMs,
+    (clock) => backend?.setAudioSync(clock),
+  );
   const a11yOverlay = new A11yOverlay(a11yRoot, (backendDomNodeId, action, value) => {
     backend.a11yAction(backendDomNodeId, action, value);
   });
@@ -2594,7 +2597,15 @@ async function boot() {
         if (!bareMode) a11yOverlay.update(ev.treeSeq, ev.focusedNodeId, ev.nodes);
         break;
       case "audioChunk":
-        audioPlayer.enqueue(ev.streamId, ev.codec, ev.sampleRate, ev.channels, ev.timestampUs, ev.data);
+        audioPlayer.enqueue(
+          ev.streamId,
+          ev.codec,
+          ev.sampleRate,
+          ev.channels,
+          ev.timestampUs,
+          ev.data,
+          ev.serverTimeUs ?? 0n,
+        );
         break;
       case "findResult":
         onFindResult(ev.activeMatch, ev.totalMatches);

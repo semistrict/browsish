@@ -198,6 +198,7 @@ struct OpusStreamState {
   int input_sample_rate = 0;
   int channels = 0;
   int frame_size = 0;  // 20ms in samples per channel
+  int bitrate_bps = 0;
   uint64_t pending_ts_us = 0;
   uint64_t last_input_ts_us = 0;
   double resample_phase = 0.0;
@@ -230,7 +231,8 @@ struct OpusStreamState {
     if (err != OPUS_OK || !raw) {
       return false;
     }
-    opus_encoder_ctl(raw, OPUS_SET_BITRATE(ch == 2 ? 96000 : 64000));
+    const int initial_bps = ch == 2 ? 96000 : 64000;
+    opus_encoder_ctl(raw, OPUS_SET_BITRATE(initial_bps));
     opus_encoder_ctl(raw, OPUS_SET_COMPLEXITY(5));
     opus_encoder_ctl(raw, OPUS_SET_SIGNAL(OPUS_SIGNAL_MUSIC));
     encoder.reset(raw);
@@ -238,6 +240,7 @@ struct OpusStreamState {
     input_sample_rate = in_sr;
     channels = ch;
     frame_size = target_sr / 50;  // 20ms frame (960 @ 48kHz)
+    bitrate_bps = initial_bps;
     pending_interleaved.clear();
     pending_ts_us = 0;
     last_input_ts_us = 0;
@@ -1277,6 +1280,15 @@ void BvsClient::SendAudioPlanarF32(uint32_t stream_id,
         st_ptr = std::make_unique<OpusStreamState>();
       }
       if (st_ptr->EnsureInitialized(sample_rate, out_ch)) {
+        const uint32_t link_kbps =
+            g_target_video_kbps.load(std::memory_order_relaxed);
+        const int desired_bps = (link_kbps > 0 && link_kbps < 1500)
+                                    ? (out_ch == 2 ? 48000 : 32000)
+                                    : (out_ch == 2 ? 96000 : 64000);
+        if (st_ptr->bitrate_bps != desired_bps) {
+          opus_encoder_ctl(st_ptr->encoder.get(), OPUS_SET_BITRATE(desired_bps));
+          st_ptr->bitrate_bps = desired_bps;
+        }
         opus_ready = true;
         encoded_sample_rate = st_ptr->sample_rate;
         // Reset stale residual samples if playback paused/jumped > 200ms.

@@ -13,7 +13,7 @@ pub use codec::{
     MSG_UPDATE_EXTERNAL_TEXTURE, decode_client_message, decode_ops_slice, decode_server_envelope,
     decode_server_message, decode_server_messages_batch, encode_client_message,
     encode_multiplayer_state_uncompressed, encode_server_message, is_media_message,
-    visit_display_list_payload,
+    stamp_media_server_time, visit_display_list_payload,
 };
 pub use patch::{PatchBases, encode_display_list_patch};
 pub use types::*;

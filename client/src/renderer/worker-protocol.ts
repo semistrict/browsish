@@ -11,6 +11,7 @@ import type { NetSimStats } from "../transport/netsim";
 import type { TransportKind } from "../transport/wt";
 import type { SessionJoinMode } from "../session_conflict";
 import type { RecorderStats } from "../recorder/cost_meter";
+import type { AudioSyncClock } from "../audio/player";
 import type { RenderStats, Thumb } from "./engine";
 
 /** How a remote view connects; see `RemoteSession`. */
@@ -72,6 +73,7 @@ export type RemoteViewEvent =
       sampleRate: number;
       channels: number;
       timestampUs: bigint;
+      serverTimeUs?: bigint;
       data: Uint8Array;
     }
   | { type: "findResult"; activeMatch: number; totalMatches: number }
@@ -146,6 +148,7 @@ export interface RemoteViewCommands {
   navigate(url: string): void;
   navAction(action: 0 | 1 | 2): void;
   setDownlink(kbps: number): void;
+  setAudioSync(clock: AudioSyncClock): void;
   setNetProfile(profileId: string): void;
   pointer(kind: 0 | 1 | 2, button: number, x: number, y: number, modifiers: number): void;
   wheel(x: number, y: number, deltaX: number, deltaY: number): void;

@@ -754,6 +754,8 @@ pub enum ServerMessage {
         channels: u8,
         timestamp_us: u64,
         data: Vec<u8>,
+        /// Monotonic server clock in microseconds when emitted live (`0` if unstamped).
+        server_time_us: u64,
     },
     FindResult {
         active_match: u32,
@@ -802,6 +804,8 @@ pub enum ServerMessage {
         surface_id: u64,
         config_seq: u32,
         timestamp_us: u64,
+        /// Monotonic server clock in microseconds when emitted live (`0` for snapshot/unstamped).
+        server_time_us: u64,
     },
     MultiplayerState {
         self_peer_id: u32,

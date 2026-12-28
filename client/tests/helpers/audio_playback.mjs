@@ -4,7 +4,7 @@ import { BvsAudioPlayer } from "../../src/audio/player.ts";
 // Drive the real scheduler with decoded sample counts and a manual device
 // clock. Deliver ended events before the next arrival, as only outstanding
 // sources can be cut off by a later burst.
-export function playback(t, roundTripMs = 0) {
+export function playback(t, roundTripMs = 0, { onSyncChange, withPlaybackRate = false } = {}) {
   let now = 0;
   const scheduled = [];
   const active = new Set();
@@ -14,7 +14,8 @@ export function playback(t, roundTripMs = 0) {
     if (time < now) throw new Error("Audio clock moved backwards");
     now = time;
     for (const source of active) {
-      if (source.stopped || source.at + source.duration <= now) {
+      const playDuration = source.duration / (source.playbackRate?.value ?? 1);
+      if (source.stopped || source.at + playDuration <= now) {
         active.delete(source);
         source.onended?.();
       }
@@ -28,7 +29,7 @@ export function playback(t, roundTripMs = 0) {
       return { duration: frames / hz, numberOfChannels: 1, getChannelData: () => data };
     }
     createBufferSource() {
-      return {
+      const src = {
         connect() {},
         disconnect() {},
         start(at, offset = 0, duration = this.buffer.duration) {
@@ -40,19 +41,29 @@ export function playback(t, roundTripMs = 0) {
         },
         stop() { this.stopped = true; },
       };
+      if (withPlaybackRate) src.playbackRate = { value: 1 };
+      return src;
     }
   };
   t.after(() => {
     if (previous) Object.defineProperty(globalThis, "AudioContext", previous);
     else delete globalThis.AudioContext;
   });
-  const player = new BvsAudioPlayer(() => roundTripMs);
+  const player = new BvsAudioPlayer(() => roundTripMs, onSyncChange);
   player.unlock();
   return {
-    packet(arrivalMs, id = 1, amplitude = 0.25) {
+    packet(arrivalMs, id = 1, amplitude = 0.25, serverTimeUs = 0n) {
       advanceTo(arrivalMs / 1000);
       const time = timestamps.get(id) ?? 0n;
-      player.enqueue(id, 0, 48000, 1, time, new Uint8Array(new Float32Array(960).fill(amplitude).buffer));
+      player.enqueue(
+        id,
+        0,
+        48000,
+        1,
+        time,
+        new Uint8Array(new Float32Array(960).fill(amplitude).buffer),
+        serverTimeUs,
+      );
       timestamps.set(id, time + 20_000n);
       return scheduled.at(-1);
     },
@@ -60,6 +71,7 @@ export function playback(t, roundTripMs = 0) {
       advanceTo(Infinity);
       return player.getStats();
     },
+    player,
     scheduled,
   };
 }

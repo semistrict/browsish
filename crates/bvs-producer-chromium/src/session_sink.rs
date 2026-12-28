@@ -1,11 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bvs_proto::{
-    LayerQuad, LayerQuadKind, ServerMessage, content_id, decode_server_message,
-    encode_server_message, is_media_message, MSG_AUDIO_CHUNK,
+    LayerQuad, LayerQuadKind, MSG_AUDIO_CHUNK, ServerMessage, content_id, decode_server_message,
+    encode_server_message, is_media_message, stamp_media_server_time,
 };
 
 use crate::display_list_version::DisplayListVersion;
@@ -450,6 +450,10 @@ pub struct SessionSink {
     last_scroll_ms: AtomicU64,
     /// When the tab last streamed audio (epoch ms, 0 if never).
     last_audio_ms: AtomicU64,
+    /// When the tab last streamed live audio or passthrough video (epoch ms, 0 if never).
+    last_media_ms: AtomicU64,
+    /// Monotonic anchor for shared server media clock timestamps (`server_time_us`).
+    clock_epoch: Instant,
     /// The size, in CSS pixels, the tab last rendered at.
     rendered_viewport: watch::Sender<(u32, u32)>,
     /// `(viewport_h, root_content_h)` of the latest rendered scene.
@@ -463,9 +467,15 @@ impl SessionSink {
             on_meta_change,
             last_scroll_ms: AtomicU64::new(0),
             last_audio_ms: AtomicU64::new(0),
+            last_media_ms: AtomicU64::new(0),
+            clock_epoch: Instant::now(),
             rendered_viewport: watch::Sender::new((0, 0)),
             rendered_doc_metrics: Mutex::new(None),
         }
+    }
+
+    fn clock_us(&self) -> u64 {
+        (self.clock_epoch.elapsed().as_micros() as u64).max(1)
     }
 
     /// Records the viewport size and root document content height of a scene the tab rendered.
@@ -508,12 +518,19 @@ impl SessionSink {
     /// Records that the tab streamed audio just now: someone may be listening, which is use
     /// of the browser even when nobody touches it.
     pub fn note_audio(&self) {
-        self.last_audio_ms.store(now_epoch_ms(), Ordering::Relaxed);
+        let now = now_epoch_ms();
+        self.last_audio_ms.store(now, Ordering::Relaxed);
+        self.last_media_ms.store(now, Ordering::Relaxed);
     }
 
     /// When the tab last streamed audio (epoch ms), or 0 if it never has.
     pub fn last_audio_ms(&self) -> u64 {
         self.last_audio_ms.load(Ordering::Relaxed)
+    }
+
+    /// When the tab last streamed live audio or passthrough video (epoch ms), or 0.
+    pub fn last_media_ms(&self) -> u64 {
+        self.last_media_ms.load(Ordering::Relaxed)
     }
 
     /// Attaches a WebSocket client to this session and enqueues only the resources
@@ -970,15 +987,17 @@ impl SessionSink {
     }
 
     pub fn emit_external_texture_present(&self, surface_id: u64, frame: Vec<u8>) {
+        self.last_media_ms.store(now_epoch_ms(), Ordering::Relaxed);
+        let live = stamp_media_server_time(&frame, self.clock_us());
         let mut guard = self.state.lock().unwrap();
         let (snap, subs) = &mut *guard;
-        snap.external_texture_presents
-            .insert(surface_id, frame.clone());
+        // Keep the snapshot unstamped so late-joining or tab-switching viewers display immediately.
+        snap.external_texture_presents.insert(surface_id, frame);
         subs.retain(|s| {
             if !s.wants_video() {
                 return !s.tx.is_closed();
             }
-            send_droppable(&s.tx, frame.clone())
+            send_droppable(&s.tx, live.clone())
         });
     }
 
@@ -1173,6 +1192,12 @@ impl SessionSink {
 
     pub fn emit_transient(&self, frame: Vec<u8>) {
         let kind = frame.get(3).copied().unwrap_or_default();
+        let frame = if kind == MSG_AUDIO_CHUNK {
+            self.last_media_ms.store(now_epoch_ms(), Ordering::Relaxed);
+            stamp_media_server_time(&frame, self.clock_us())
+        } else {
+            frame
+        };
         let mut guard = self.state.lock().unwrap();
         guard.1.retain(|s| {
             let wanted = if kind == MSG_AUDIO_CHUNK {

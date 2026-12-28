@@ -385,6 +385,7 @@ export type ServerMessage =
       channels: number;
       timestampUs: bigint;
       data: Uint8Array;
+      serverTimeUs: bigint;
     }
   | {
       kind: "FindResult";
@@ -441,6 +442,7 @@ export type ServerMessage =
       surfaceId: bigint;
       configSeq: number;
       timestampUs: bigint;
+      serverTimeUs: bigint;
     }
   | {
       kind: "MultiplayerState";

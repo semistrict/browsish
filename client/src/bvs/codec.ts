@@ -753,6 +753,7 @@ export function decodeServerEnvelope(envelope: ServerEnvelope, opts?: DecodeOpti
       const timestampUs = p.u64();
       const len = p.u32();
       const data = new Uint8Array(p.slice(len));
+      const serverTimeUs = p.remaining() >= 8 ? p.u64() : 0n;
       return {
         kind: "AudioChunk",
         streamId,
@@ -761,6 +762,7 @@ export function decodeServerEnvelope(envelope: ServerEnvelope, opts?: DecodeOpti
         channels,
         timestampUs,
         data,
+        serverTimeUs,
       };
     }
     case 0x0e:
@@ -846,13 +848,19 @@ export function decodeServerEnvelope(envelope: ServerEnvelope, opts?: DecodeOpti
         description,
       };
     }
-    case 0x15:
+    case 0x15: {
+      const surfaceId = p.u64();
+      const configSeq = p.u32();
+      const timestampUs = p.u64();
+      const serverTimeUs = p.remaining() >= 8 ? p.u64() : 0n;
       return {
         kind: "PresentExternalTexture",
-        surfaceId: p.u64(),
-        configSeq: p.u32(),
-        timestampUs: p.u64(),
+        surfaceId,
+        configSeq,
+        timestampUs,
+        serverTimeUs,
       };
+    }
     case 0x16: {
       const selfPeerId = p.u32();
       const maxSeats = p.u8();

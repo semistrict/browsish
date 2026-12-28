@@ -12,6 +12,17 @@ export interface AudioStats {
   contextState: string;
 }
 
+export interface AudioSyncClock {
+  active: boolean;
+  hasServerClock: boolean;
+  /** Epoch-anchored client speaker playout time (`timeOrigin + playWallMs`) minus `serverTimeMs`. */
+  offsetMs: number;
+  /** Current speaker playout delay in ms (fallback when `serverTimeUs === 0`). */
+  delayMs: number;
+  /** Epoch-ms after which audio is no longer actively playing out. */
+  activeUntilEpochMs: number;
+}
+
 // Keep interactive startup short. After losing a whole packet on an established
 // stream, wait for a block of speech before resuming. A render-quantum slip
 // alone shouldn't trigger that wait.
@@ -20,9 +31,9 @@ const REBUFFER_SECONDS = 0.2;
 const RECOVERY_TARGET_SECONDS = 0.4;
 const MAX_RESERVE_SECONDS = 0.75;
 const MAX_QUEUE_SECONDS = 0.96;
-const MAX_RECOVERY_SECONDS = 1.4;
+const MAX_RECOVERY_SECONDS = 2.4;
 
-type Queue = Map<AudioBufferSourceNode, { buffer: AudioBuffer; at: number; duration: number }>;
+type Queue = Map<AudioBufferSourceNode, { buffer: AudioBuffer; at: number; duration: number; rate: number }>;
 
 interface Timeline {
   end: number;
@@ -50,6 +61,7 @@ function isSilent(buf: AudioBuffer): boolean {
 export class BvsAudioPlayer {
   private ctx: AudioContext | null = null;
   private decoders = new Map<number, AudioDecoder>();
+  private pendingServerTimes = new Map<number, Map<number, number>>();
   private timelines = new Map<number, Timeline>();
   private activeSources = new Map<number, Queue>();
   private chunksReceived = 0;
@@ -67,10 +79,32 @@ export class BvsAudioPlayer {
   // shouldn't have to underrun to rediscover the same bursty connection.
   private peakDelay = 0;
   private peakAt = 0;
+  private hasServerOffset = false;
+  private syncOffsetMs = 0;
+  private syncDelayMs = 0;
+  private syncActiveUntilEpochMs = 0;
+  private lastSyncSentMs = Number.NEGATIVE_INFINITY;
+  private lastSyncSentOffsetMs = Number.NaN;
   private readonly roundTripMs: () => number;
+  private readonly onSyncChange?: (clock: AudioSyncClock) => void;
 
-  constructor(roundTripMs: () => number = () => 0) {
+  constructor(
+    roundTripMs: () => number = () => 0,
+    onSyncChange?: (clock: AudioSyncClock) => void,
+  ) {
     this.roundTripMs = roundTripMs;
+    this.onSyncChange = onSyncChange;
+  }
+
+  getSyncClock(): AudioSyncClock {
+    const nowEpochMs = performance.timeOrigin + performance.now();
+    return {
+      active: this.ctx?.state === "running" && nowEpochMs <= this.syncActiveUntilEpochMs,
+      hasServerClock: this.hasServerOffset,
+      offsetMs: this.syncOffsetMs,
+      delayMs: this.syncDelayMs,
+      activeUntilEpochMs: this.syncActiveUntilEpochMs,
+    };
   }
 
   getStats(): AudioStats {
@@ -109,6 +143,7 @@ export class BvsAudioPlayer {
     channels: number,
     timestampUs: bigint,
     data: Uint8Array,
+    serverTimeUs: bigint = 0n,
   ): void {
     if (data.byteLength === 0) return;
     this.lastChunkAtMs = performance.now();
@@ -133,7 +168,7 @@ export class BvsAudioPlayer {
           out[i] = floats[i * ch + c];
         }
       }
-      this.scheduleBuffer(streamId, buf, Number(timestampUs));
+      this.scheduleBuffer(streamId, buf, Number(timestampUs), Number(serverTimeUs));
       return;
     }
 
@@ -160,10 +195,23 @@ export class BvsAudioPlayer {
         this.decoders.set(streamId, dec);
       }
       if (dec.state === "configured") {
+        const tsNum = Number(timestampUs);
+        if (serverTimeUs > 0n) {
+          let map = this.pendingServerTimes.get(streamId);
+          if (!map) {
+            map = new Map();
+            this.pendingServerTimes.set(streamId, map);
+          }
+          map.set(tsNum, Number(serverTimeUs));
+          if (map.size > 128) {
+            const oldest = map.keys().next().value;
+            if (oldest !== undefined) map.delete(oldest);
+          }
+        }
         dec.decode(
           new EncodedAudioChunk({
             type: "key",
-            timestamp: Number(timestampUs),
+            timestamp: tsNum,
             data,
           }),
         );
@@ -178,19 +226,35 @@ export class BvsAudioPlayer {
     for (let c = 0; c < ch; c++) {
       ad.copyTo(buf.getChannelData(c), { planeIndex: c, format: "f32-planar" });
     }
-    this.scheduleBuffer(streamId, buf, ad.timestamp);
+    const map = this.pendingServerTimes.get(streamId);
+    const serverTimeUs = map?.get(ad.timestamp) ?? 0;
+    map?.delete(ad.timestamp);
+    this.scheduleBuffer(streamId, buf, ad.timestamp, serverTimeUs);
   }
 
-  private play(ctx: AudioContext, queue: Queue, buffer: AudioBuffer, at: number, duration: number): void {
+  private play(
+    ctx: AudioContext,
+    queue: Queue,
+    buffer: AudioBuffer,
+    at: number,
+    duration: number,
+    rate = 1,
+  ): number {
     const source = ctx.createBufferSource();
     source.buffer = buffer;
+    let appliedRate = 1;
+    if (rate !== 1 && source.playbackRate && typeof source.playbackRate.value === "number") {
+      source.playbackRate.value = rate;
+      appliedRate = rate;
+    }
     source.connect(ctx.destination);
-    queue.set(source, { buffer, at, duration });
+    queue.set(source, { buffer, at, duration, rate: appliedRate });
     source.onended = () => {
       if (queue.delete(source)) this.chunksPlayed++;
       source.disconnect();
     };
     source.start(at, 0, duration);
+    return duration / appliedRate;
   }
 
   // Web Audio sources are single-use. If a whole burst arrives while we
@@ -203,8 +267,8 @@ export class BvsAudioPlayer {
     const advance = Math.min(shift, first.at - ctx.currentTime - STARTUP_SECONDS);
     if (advance <= 0) return 0;
     this.stopQueue(queue);
-    for (const { buffer, at, duration } of pending) {
-      this.play(ctx, queue, buffer, at - advance, duration);
+    for (const { buffer, at, duration, rate } of pending) {
+      this.play(ctx, queue, buffer, at - advance, duration, rate);
     }
     return advance;
   }
@@ -228,7 +292,12 @@ export class BvsAudioPlayer {
     return Math.max(REBUFFER_SECONDS, remaining);
   }
 
-  private scheduleBuffer(streamId: number, buf: AudioBuffer, timestampUs: number): void {
+  private scheduleBuffer(
+    streamId: number,
+    buf: AudioBuffer,
+    timestampUs: number,
+    serverTimeUs = 0,
+  ): void {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
     let queue = this.activeSources.get(streamId);
@@ -272,16 +341,20 @@ export class BvsAudioPlayer {
       shift -= advance;
     }
     if (scheduled - now > Math.min(MAX_QUEUE_SECONDS + shift, MAX_RECOVERY_SECONDS)) {
-      shift = 0;
+      // Keep the measured jitter reserve on resync instead of dropping back to
+      // bare startup, which would immediately underrun again on a high-RTT link.
+      shift = Math.max(0, startup - STARTUP_SECONDS);
       this.discardedChunks += queue.size;
       this.stopQueue(queue);
-      scheduled = now + STARTUP_SECONDS;
+      scheduled = now + startup;
     }
     // Pay back excess delay during pauses. Keep the first 80 ms intact,
     // then trim at most half of each silent packet until jitter fits again.
     let silence = 0;
     let duration = buf.duration;
-    const excess = scheduled - now - RECOVERY_TARGET_SECONDS;
+    let rate = 1;
+    const targetLead = Math.max(RECOVERY_TARGET_SECONDS, startup);
+    const excess = scheduled - now - targetLead;
     if (continuous && excess > 0 && shift > 0 && isSilent(buf)) {
       silence = timeline.silence + buf.duration;
       if (timeline.silence >= 0.08) {
@@ -289,15 +362,62 @@ export class BvsAudioPlayer {
         duration -= trim;
         shift -= trim;
       }
+    } else if (continuous && excess > 0.25 && shift > 0) {
+      // Continuous speech or music rarely contains pure digital silence. Gently
+      // speed up playout by 3-5% (imperceptible) to drain excess lag smoothly
+      // without cutting a single sample.
+      rate = excess > 0.65 ? 1.05 : 1.03;
     }
-    this.play(this.ctx, queue, buf, scheduled, duration);
+    const playDuration = this.play(this.ctx, queue, buf, scheduled, duration, rate);
+    if (playDuration < duration) {
+      shift = Math.max(0, shift - (duration - playDuration));
+    }
     this.timelines.set(streamId, {
-      end: scheduled + duration,
+      end: scheduled + playDuration,
       silence,
       expectedArrival: expected + buf.duration,
       established: continuous,
       shift,
       nextUs: timestampUs + Math.round(buf.duration * 1_000_000),
     });
+
+    if (this.onSyncChange) {
+      const wallNowMs = performance.now();
+      const wallEpochMs = performance.timeOrigin + wallNowMs;
+      const outputLatency =
+        (typeof this.ctx.outputLatency === "number" && this.ctx.outputLatency > 0
+          ? this.ctx.outputLatency
+          : typeof this.ctx.baseLatency === "number" && this.ctx.baseLatency > 0
+            ? this.ctx.baseLatency
+            : 0);
+      const leadSec = Math.max(0, scheduled - now) + outputLatency;
+      const playEpochMs = wallEpochMs + leadSec * 1000;
+      const delayMs = leadSec * 1000;
+      if (serverTimeUs > 0) {
+        const sampleOffset = playEpochMs - serverTimeUs / 1000;
+        if (!this.hasServerOffset || Math.abs(sampleOffset - this.syncOffsetMs) > 40) {
+          this.syncOffsetMs = sampleOffset;
+          this.hasServerOffset = true;
+        } else {
+          this.syncOffsetMs += (sampleOffset - this.syncOffsetMs) * 0.25;
+        }
+      }
+      this.syncDelayMs = delayMs;
+      this.syncActiveUntilEpochMs = wallEpochMs + Math.max(0, scheduled + playDuration - now) * 1000 + 600;
+      const jumped =
+        Number.isNaN(this.lastSyncSentOffsetMs) ||
+        Math.abs(this.syncOffsetMs - this.lastSyncSentOffsetMs) > 15;
+      if (jumped || wallNowMs - this.lastSyncSentMs >= 50) {
+        this.lastSyncSentMs = wallNowMs;
+        this.lastSyncSentOffsetMs = this.syncOffsetMs;
+        this.onSyncChange({
+          active: true,
+          hasServerClock: this.hasServerOffset,
+          offsetMs: this.syncOffsetMs,
+          delayMs: this.syncDelayMs,
+          activeUntilEpochMs: this.syncActiveUntilEpochMs,
+        });
+      }
+    }
   }
 }

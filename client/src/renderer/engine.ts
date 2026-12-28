@@ -13,6 +13,7 @@ import CanvasKitInit, {
 } from "canvaskit-wasm";
 import wasmUrl from "canvaskit-wasm/bin/canvaskit.wasm?url";
 
+import type { AudioSyncClock } from "../audio/player";
 import { decodeDisplayListOps, DisplayListOpStream } from "../bvs/codec";
 import type {
   LazyDisplayListOps,
@@ -380,9 +381,18 @@ export class BrowsishRenderer {
       hasPresented: boolean;
       pausedOffscreen: boolean;
       pendingFrames: VideoFrame[];
+      encodedQueue: Array<{ isKeyframe: boolean; timestampUs: number; data: Uint8Array }>;
+      pendingPresents: Array<{ ptsUs: number; serverTimeMs: number; arrivalEpochMs: number }>;
       decoder: VideoDecoder;
     }
   >();
+  private audioSync: AudioSyncClock = {
+    active: false,
+    hasServerClock: false,
+    offsetMs: 0,
+    delayMs: 0,
+    activeUntilEpochMs: 0,
+  };
   private onKeyframeRequest: ((surfaceId: bigint) => void) | null = null;
   private externalVideoFramesReceived = 0;
   private externalVideoFramesDecoded = 0;
@@ -805,6 +815,10 @@ export class BrowsishRenderer {
       throw new Error("CanvasKit failed to create WebGL2 or Software canvas surface");
     }
     return { surface: swSurface, backend: "Software", grContext: null };
+  }
+
+  setAudioSync(clock: AudioSyncClock): void {
+    this.audioSync = { ...clock };
   }
 
   setMultiplayerActive(active: boolean): void {
@@ -1435,6 +1449,8 @@ export class BrowsishRenderer {
     if (prev) {
       for (const pf of prev.pendingFrames) pf.close();
       prev.pendingFrames.length = 0;
+      prev.encodedQueue.length = 0;
+      prev.pendingPresents.length = 0;
       if (prev.decoder.state !== "closed") prev.decoder.close();
     }
 
@@ -1449,6 +1465,8 @@ export class BrowsishRenderer {
       hasPresented: false,
       pausedOffscreen: false,
       pendingFrames: [] as VideoFrame[],
+      encodedQueue: [] as Array<{ isKeyframe: boolean; timestampUs: number; data: Uint8Array }>,
+      pendingPresents: [] as Array<{ ptsUs: number; serverTimeMs: number; arrivalEpochMs: number }>,
       decoder: null as unknown as VideoDecoder,
     };
 
@@ -1491,9 +1509,12 @@ export class BrowsishRenderer {
             this.displayDecodedVideoFrame(surfaceId, first);
           }
         }
+        this.pumpPassthroughDecoder(surfaceId, entry);
       }),
       error: this.host.callback(`video:${surfaceId}:error`, () => {
         entry.gotKeyframe = false;
+        entry.encodedQueue.length = 0;
+        entry.pendingPresents.length = 0;
         this.onKeyframeRequest?.(surfaceId);
       }),
     });
@@ -1532,6 +1553,79 @@ export class BrowsishRenderer {
     );
   }
 
+  private pumpPassthroughDecoder(
+    surfaceId: bigint,
+    entry: {
+      gotKeyframe: boolean;
+      wantedPtsUs: number | null;
+      pendingFrames: VideoFrame[];
+      encodedQueue: Array<{ isKeyframe: boolean; timestampUs: number; data: Uint8Array }>;
+      decoder: VideoDecoder;
+    },
+  ): void {
+    if (entry.decoder.state !== "configured") return;
+    const maxInFlight = entry.wantedPtsUs !== null ? 5 : 4;
+    while (
+      entry.encodedQueue.length > 0 &&
+      entry.pendingFrames.length + entry.decoder.decodeQueueSize < maxInFlight
+    ) {
+      const next = entry.encodedQueue.shift()!;
+      try {
+        entry.decoder.decode(
+          new EncodedVideoChunk({
+            type: next.isKeyframe ? "key" : "delta",
+            timestamp: next.timestampUs,
+            data: next.data,
+          }),
+        );
+      } catch {
+        entry.gotKeyframe = false;
+        entry.encodedQueue.length = 0;
+        this.onKeyframeRequest?.(surfaceId);
+        return;
+      }
+    }
+  }
+
+  private presentDueEpochMs(
+    item: { serverTimeMs: number; arrivalEpochMs: number },
+    nowEpochMs: number,
+  ): number {
+    const sync = this.audioSync;
+    if (!sync.active || nowEpochMs > sync.activeUntilEpochMs) return nowEpochMs;
+    const raw =
+      item.serverTimeMs > 0 && sync.hasServerClock
+        ? item.serverTimeMs + sync.offsetMs
+        : item.arrivalEpochMs + Math.max(0, sync.delayMs);
+    return Math.max(nowEpochMs - 2000, Math.min(nowEpochMs + 2500, raw));
+  }
+
+  private tickVideoPresents(nowMs: number): void {
+    const nowEpochMs = performance.timeOrigin + nowMs;
+    const sync = this.audioSync;
+    const audioActive = sync.active && nowEpochMs <= sync.activeUntilEpochMs;
+    for (const [surfaceId, entry] of this.videoDecoders) {
+      if (!entry.passthrough || entry.pausedOffscreen) continue;
+      if (entry.pendingPresents.length > 0) {
+        let duePts: number | null = null;
+        while (entry.pendingPresents.length > 0) {
+          const head = entry.pendingPresents[0];
+          const due = audioActive ? this.presentDueEpochMs(head, nowEpochMs) : nowEpochMs;
+          if (due <= nowEpochMs + 8) {
+            duePts = head.ptsUs;
+            entry.pendingPresents.shift();
+          } else {
+            break;
+          }
+        }
+        if (duePts !== null) {
+          entry.wantedPtsUs = this.presentQueuedFrame(surfaceId, duePts) ? null : duePts;
+        }
+      }
+      this.pumpPassthroughDecoder(surfaceId, entry);
+    }
+  }
+
   private handlePresentExternalTexture(
     msg: Extract<ServerMessage, { kind: "PresentExternalTexture" }>,
   ): void {
@@ -1543,7 +1637,20 @@ export class BrowsishRenderer {
     const entry = this.videoDecoders.get(surfaceId);
     if (!entry || !entry.passthrough || entry.pausedOffscreen) return;
     const targetPtsUs = Number(msg.timestampUs);
-    entry.wantedPtsUs = this.presentQueuedFrame(surfaceId, targetPtsUs) ? null : targetPtsUs;
+    const nowEpochMs = performance.timeOrigin + this.host.now();
+    const serverTimeMs = msg.serverTimeUs > 0n ? Number(msg.serverTimeUs) / 1000 : 0;
+    const item = { ptsUs: targetPtsUs, serverTimeMs, arrivalEpochMs: nowEpochMs };
+    const due = entry.hasPresented ? this.presentDueEpochMs(item, nowEpochMs) : nowEpochMs;
+    if (entry.pendingPresents.length === 0 && due <= nowEpochMs + 8) {
+      entry.wantedPtsUs = this.presentQueuedFrame(surfaceId, targetPtsUs) ? null : targetPtsUs;
+      this.pumpPassthroughDecoder(surfaceId, entry);
+      return;
+    }
+    entry.pendingPresents.push(item);
+    if (entry.pendingPresents.length > 240) {
+      entry.pendingPresents.shift();
+    }
+    this.pumpPassthroughDecoder(surfaceId, entry);
   }
 
   private handleExternalTexture(
@@ -1630,6 +1737,8 @@ export class BrowsishRenderer {
             for (const pf of entry.pendingFrames) pf.close();
             entry.pendingFrames.length = 0;
           }
+          entry.encodedQueue.length = 0;
+          entry.pendingPresents.length = 0;
           entry.pausedOffscreen = true;
           entry.gotKeyframe = false;
           entry.wantedPtsUs = null;
@@ -1670,17 +1779,43 @@ export class BrowsishRenderer {
         entry.gotKeyframe = true;
       }
       if (entry.decoder.state === "configured") {
-        try {
-          entry.decoder.decode(
-            new EncodedVideoChunk({
-              type: msg.isKeyframe ? "key" : "delta",
-              timestamp: Number(msg.timestampUs),
-              data: msg.data,
-            }),
-          );
-        } catch {
-          entry.gotKeyframe = false;
-          this.onKeyframeRequest?.(surfaceId);
+        if (entry.passthrough) {
+          entry.encodedQueue.push({
+            isKeyframe: msg.isKeyframe,
+            timestampUs: Number(msg.timestampUs),
+            data: msg.data,
+          });
+          if (entry.encodedQueue.length > 600) {
+            let lastKey = -1;
+            for (let i = entry.encodedQueue.length - 1; i >= 0; i--) {
+              if (entry.encodedQueue[i].isKeyframe) {
+                lastKey = i;
+                break;
+              }
+            }
+            if (lastKey > 0) {
+              entry.encodedQueue.splice(0, lastKey);
+            } else {
+              entry.encodedQueue.length = 0;
+              entry.gotKeyframe = false;
+              this.onKeyframeRequest?.(surfaceId);
+              return;
+            }
+          }
+          this.pumpPassthroughDecoder(surfaceId, entry);
+        } else {
+          try {
+            entry.decoder.decode(
+              new EncodedVideoChunk({
+                type: msg.isKeyframe ? "key" : "delta",
+                timestamp: Number(msg.timestampUs),
+                data: msg.data,
+              }),
+            );
+          } catch {
+            entry.gotKeyframe = false;
+            this.onKeyframeRequest?.(surfaceId);
+          }
         }
       }
     }
@@ -1957,6 +2092,8 @@ export class BrowsishRenderer {
     for (const d of this.videoDecoders.values()) {
       for (const pf of d.pendingFrames) pf.close();
       d.pendingFrames.length = 0;
+      d.encodedQueue.length = 0;
+      d.pendingPresents.length = 0;
       if (d.decoder.state !== "closed") d.decoder.close();
     }
     this.videoDecoders.clear();
@@ -2333,6 +2470,7 @@ export class BrowsishRenderer {
       }
     }
     this.onFrameTick?.(now);
+    this.tickVideoPresents(now);
 
     const scrolling = this.isActivelyScrolling(now);
     if (this.stagedResizedPictures.size > 0) {
@@ -2465,6 +2603,29 @@ export class BrowsishRenderer {
 
   /** Waits until every video decoder has put out all it was given. */
   async drainVideo(): Promise<void> {
+    for (const [surfaceId, d] of this.videoDecoders) {
+      if (d.pendingPresents.length > 0) {
+        const last = d.pendingPresents[d.pendingPresents.length - 1];
+        d.pendingPresents.length = 0;
+        d.wantedPtsUs = this.presentQueuedFrame(surfaceId, last.ptsUs) ? null : last.ptsUs;
+      }
+      if (d.decoder.state === "configured") {
+        while (d.encodedQueue.length > 0) {
+          const next = d.encodedQueue.shift()!;
+          try {
+            d.decoder.decode(
+              new EncodedVideoChunk({
+                type: next.isKeyframe ? "key" : "delta",
+                timestamp: next.timestampUs,
+                data: next.data,
+              }),
+            );
+          } catch {
+            break;
+          }
+        }
+      }
+    }
     await Promise.allSettled(
       [...this.videoDecoders.values()].map((d) =>
         d.decoder.state === "configured" ? d.decoder.flush() : Promise.resolve(),

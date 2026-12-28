@@ -40,7 +40,15 @@ export class AudioStream {
         if (!frame.byteLength) return;
         const msg = decodeServerMessage(frame);
         if (msg.kind !== "AudioChunk") return;
-        this.player.enqueue(msg.streamId, msg.codec, msg.sampleRate, msg.channels, msg.timestampUs, msg.data);
+        this.player.enqueue(
+          msg.streamId,
+          msg.codec,
+          msg.sampleRate,
+          msg.channels,
+          msg.timestampUs,
+          msg.data,
+          msg.serverTimeUs,
+        );
         this.onAudio();
       }, (response) => {
         // A server that ignored the lane parameters still sends inline audio.

@@ -249,6 +249,7 @@ function createNativeMetalView(
         sampleRate: Number(raw.sampleRate ?? 48000),
         channels: Number(raw.channels ?? 2),
         timestampUs: BigInt(String(raw.timestampUs ?? 0)),
+        serverTimeUs: BigInt(String(raw.serverTimeUs ?? 0)),
         data: typeof raw.dataB64 === "string" ? base64ToUint8(raw.dataB64) : new Uint8Array(0),
       });
       return;
@@ -498,6 +499,7 @@ const COMMANDS: Record<keyof RemoteViewCommands, true> = {
   navigate: true,
   navAction: true,
   setDownlink: true,
+  setAudioSync: true,
   setNetProfile: true,
   pointer: true,
   wheel: true,

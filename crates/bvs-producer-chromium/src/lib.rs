@@ -1148,6 +1148,11 @@ impl ChromiumSession {
         self.sink.last_audio_ms()
     }
 
+    /// When this tab last streamed live audio or passthrough video (epoch ms), or 0.
+    pub fn last_media_ms(&self) -> u64 {
+        self.sink.last_media_ms()
+    }
+
     /// Returns `(viewport_h, root_content_h)` of the latest rendered scene, if any.
     pub fn rendered_scene_metrics(&self) -> Option<(f32, f32)> {
         self.sink.rendered_scene_metrics()

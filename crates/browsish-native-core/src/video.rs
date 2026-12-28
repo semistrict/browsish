@@ -1464,6 +1464,7 @@ mod tests {
                 surface_id: 42,
                 config_seq: 1,
                 timestamp_us: 1000,
+                server_time_us: 0,
             },
             0,
         );

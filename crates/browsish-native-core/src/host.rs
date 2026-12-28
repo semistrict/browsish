@@ -1797,6 +1797,7 @@ pub fn server_msg_to_js_event(msg: &ServerMessage) -> Option<Value> {
             channels,
             timestamp_us,
             data,
+            server_time_us,
         } => Some(json!({
             "type": "audioChunk",
             "streamId": stream_id,
@@ -1804,6 +1805,7 @@ pub fn server_msg_to_js_event(msg: &ServerMessage) -> Option<Value> {
             "sampleRate": sample_rate,
             "channels": channels,
             "timestampUs": timestamp_us.to_string(),
+            "serverTimeUs": server_time_us.to_string(),
             "dataB64": BASE64.encode(data),
         })),
         ServerMessage::FindResult {

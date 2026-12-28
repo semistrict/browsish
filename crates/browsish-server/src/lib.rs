@@ -651,6 +651,23 @@ impl AppState {
             .max()
             .unwrap_or(0)
     }
+
+    /// Whether any open tab streamed live audio or passthrough video within the last 3 seconds.
+    fn media_recently_active(&self) -> bool {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let last = {
+            let pool = self.tab_pool.lock().unwrap();
+            pool.tabs
+                .iter()
+                .map(|t| t.session.last_media_ms().max(t.session.last_audio_ms()))
+                .max()
+                .unwrap_or(0)
+        };
+        last > 0 && now_ms.saturating_sub(last) < 3_000
+    }
 }
 
 /// Tracks which content-addressed resources a connected client already holds in cache (synthetic mode).
@@ -2425,11 +2442,11 @@ async fn media_stream_handler(
         _ => SubscriberFilter::MediaOnly,
     };
     let audio = filter == SubscriberFilter::AudioOnly;
-    let (wire_tx, wire_rx) = mpsc::channel::<Vec<u8>>(if audio { 8 } else { 128 });
+    let (wire_tx, wire_rx) = mpsc::channel::<Vec<u8>>(if audio { 32 } else { 128 });
 
     tokio::spawn(async move {
         let mut tab_list_rx = state.tab_list_watch.subscribe();
-        let (raw_tx, mut raw_rx) = mpsc::channel::<Vec<u8>>(if audio { 32 } else { VIEWER_QUEUE });
+        let (raw_tx, mut raw_rx) = mpsc::channel::<Vec<u8>>(if audio { 128 } else { VIEWER_QUEUE });
         let mut active: Option<(u32, Arc<ChromiumSession>, u64)> = None;
 
         let pick_target =
@@ -2529,14 +2546,60 @@ async fn image_stream_handler(
         }
     };
     let keepalive = tokio::time::interval(STREAM_KEEPALIVE);
-    let frames = futures_util::stream::unfold((images, keepalive), |(images, mut keepalive)| async move {
-        let frame = tokio::select! {
-            biased;
-            _ = keepalive.tick() => Vec::new(),
-            frame = images.next() => frame?,
-        };
-        Some((length_prefixed(&frame), (images, keepalive)))
-    });
+    let next_send = tokio::time::Instant::now();
+    let pending: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
+    let frames = futures_util::stream::unfold(
+        (images, keepalive, state, next_send, pending),
+        |(images, mut keepalive, state, mut next_send, mut pending)| async move {
+            let chunk = if let Some(part) = pending.pop_front() {
+                part
+            } else {
+                let frame = tokio::select! {
+                    biased;
+                    _ = keepalive.tick() => Vec::new(),
+                    frame = images.next() => frame?,
+                };
+                let wire = length_prefixed(&frame);
+                if frame.is_empty() {
+                    return Some((wire, (images, keepalive, state, next_send, pending)));
+                }
+                let link_kbps = state.viewer_links.browser_kbps();
+                if link_kbps > 0 && link_kbps < 5_000 && wire.len() > 16 * 1024 {
+                    // Slice large thumbnails into 16 KiB paced writes on slow links so a single
+                    // image never overflows a small bottleneck queue ahead of audio or video.
+                    let mut chunks = wire.chunks(16 * 1024).map(|c| c.to_vec());
+                    let first = chunks.next().unwrap_or_default();
+                    pending.extend(chunks);
+                    first
+                } else {
+                    wire
+                }
+            };
+            let link_kbps = state.viewer_links.browser_kbps();
+            if link_kbps > 0 && link_kbps < 5_000 {
+                // Pace `/image-stream` on slow links: yield aggressively (~15%) while live media
+                // is playing and allow ~70% otherwise so page loads stay responsive without
+                // building a multi-megabyte TCP backlog before playback begins.
+                let now = tokio::time::Instant::now();
+                if next_send > now {
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(next_send) => {}
+                        _ = keepalive.tick() => {}
+                    }
+                }
+                let pace_bps = if state.media_recently_active() {
+                    (u64::from(link_kbps) * 125 * 15 / 100).max(8_000)
+                } else {
+                    (u64::from(link_kbps) * 125 * 70 / 100).max(24_000)
+                };
+                let cost_ms = chunk.len() as u64 * 1000 / pace_bps;
+                next_send = tokio::time::Instant::now() + Duration::from_millis(cost_ms);
+            } else {
+                next_send = tokio::time::Instant::now();
+            }
+            Some((chunk, (images, keepalive, state, next_send, pending)))
+        },
+    );
     streamed_frames(frames).into_response()
 }
 

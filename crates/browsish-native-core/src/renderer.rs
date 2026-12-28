@@ -865,6 +865,7 @@ impl BvsRenderer {
                 surface_id,
                 config_seq,
                 timestamp_us,
+                ..
             } => {
                 if self.external_video.present(surface_id, config_seq, timestamp_us) {
                     self.dirty = true;
@@ -992,6 +993,7 @@ impl BvsRenderer {
                 surface_id,
                 config_seq,
                 timestamp_us,
+                ..
             } => {
                 if self.external_video.present(*surface_id, *config_seq, *timestamp_us) {
                     self.dirty = true;

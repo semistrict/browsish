@@ -106,3 +106,41 @@ test("use unspent rebuffer time before discarding a burst of queued speech", (t)
     assert.ok(Math.abs(source.at - burst[0].at - i * 0.02) < 1e-6);
   }
 });
+
+test("an 800 ms stall on an established high-RTT stream does not discard queued speech", (t) => {
+  const { packet, drain } = playback(t, 350, { withPlaybackRate: true });
+  // Build ~600 ms of established buffer after an initial jitter event.
+  for (let i = 0; i < 40; i++) packet(i * 20);
+  // Stall 800 ms, then deliver the 40 queued packets in a burst.
+  for (let i = 0; i < 40; i++) packet(1600);
+  // Resume steady 20 ms arrivals on continuous non-silent audio; excess lag must drain smoothly.
+  let lastSource;
+  for (let i = 1; i <= 400; i++) lastSource = packet(1600 + i * 20);
+  const finalLead = lastSource.at - (1600 + 400 * 20) / 1000;
+  const stats = drain();
+  assert.equal(stats.discardedChunks, 0, "must not discard queued speech during an 800 ms stall");
+  assert.equal(stats.chunksPlayed, 480, "every packet must play");
+  assert.ok(finalLead < 0.7, `expected continuous audio lag to drain smoothly, got ${finalLead.toFixed(3)}s`);
+});
+
+test("audio sync clock tracks server-to-speaker offset across rebuffering", (t) => {
+  let wallMs = 1000;
+  t.mock.method(performance, "now", () => wallMs);
+  const clocks = [];
+  const { packet } = playback(t, 200, { onSyncChange: (c) => clocks.push(c) });
+  // Steady packets: server emits every 20 ms starting at 10_000_000 us.
+  for (let i = 0; i < 10; i++) {
+    wallMs = 1000 + i * 20;
+    packet(i * 20, 1, 0.25, BigInt(10_000_000 + i * 20_000));
+  }
+  const initial = clocks.at(-1);
+  assert.ok(initial.active && initial.hasServerClock);
+  // Stall by 500 ms so the player underruns and adds recovery reserve.
+  wallMs = 1700;
+  packet(700, 1, 0.25, BigInt(10_200_000));
+  const afterStall = clocks.at(-1);
+  assert.ok(
+    afterStall.offsetMs - initial.offsetMs > 400,
+    `expected sync offset to shift forward after stall: ${initial.offsetMs} -> ${afterStall.offsetMs}`,
+  );
+});

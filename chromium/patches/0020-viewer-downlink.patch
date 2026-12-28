@@ -40,14 +40,24 @@ diff --git a/services/network/public/mojom/network_context.mojom b/services/netw
 diff --git a/services/network/url_loader.cc b/services/network/url_loader.cc
 --- a/services/network/url_loader.cc
 +++ b/services/network/url_loader.cc
-@@ -542,14 +542,18 @@
+@@ -542,14 +542,28 @@
    }
    SetUpUrlRequestCallbacks(shared_dictionary_manager);
 
-+  const auto& throttling_profile_id =
-+      factory_params_->devtools_throttling_profile_id
-+          ? factory_params_->devtools_throttling_profile_id
-+          : request.throttling_profile_id;
++  // Browsish's automatic viewer-downlink throttle applies only to media and
++  // fetch/XHR transfers (adaptive video players), never to documents, scripts,
++  // styles, fonts, or images, so cloud Chromium loads pages at datacenter speed
++  // and thumbnails never starve video downloads.
++  const bool browsish_media_dest =
++      request.destination == mojom::RequestDestination::kVideo ||
++      request.destination == mojom::RequestDestination::kAudio ||
++      request.destination == mojom::RequestDestination::kEmpty;
++  const auto throttling_profile_id =
++      request.throttling_profile_id
++          ? request.throttling_profile_id
++          : (browsish_media_dest
++                 ? factory_params_->devtools_throttling_profile_id
++                 : std::optional<base::UnguessableToken>());
    throttling_token_ = network::ScopedThrottlingToken::MaybeCreate(
 -      url_request_->net_log().source().id, request.throttling_profile_id);
 +      url_request_->net_log().source().id, throttling_profile_id);

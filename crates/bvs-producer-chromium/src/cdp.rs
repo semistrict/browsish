@@ -208,10 +208,20 @@ impl Cdp {
     }
 
     fn network_state(kbps: u32) -> Value {
-        // Reserve 12% for audio, the page and transport overhead. CDP takes bytes/s.
+        // Reserve fixed audio/framing overhead (~120 kbps) plus 15% TCP/UI headroom
+        // so adaptive video players pick a bitrate that never saturates the viewer's
+        // last-mile link alongside audio and vector UI. CDP takes bytes/s.
+        let throughput = if kbps == 0 {
+            -1
+        } else {
+            let budget_kbps = (kbps.saturating_sub(120).saturating_mul(85) / 100)
+                .max(128)
+                .min(kbps);
+            i64::from(budget_kbps) * 125
+        };
         json!({
             "offline": false, "latency": 0,
-            "downloadThroughput": if kbps == 0 { -1 } else { i64::from(kbps) * 110 },
+            "downloadThroughput": throughput,
             "uploadThroughput": -1
         })
     }
@@ -293,7 +303,7 @@ mod tests {
                 assert!(message.get("sessionId").is_none());
                 assert_eq!(
                     message["params"]["matchedNetworkConditions"][0]["downloadThroughput"],
-                    220_000
+                    199_750
                 );
             }
             if message["sessionId"] == "player"
@@ -303,7 +313,7 @@ mod tests {
             }
         }
         assert_eq!(rules, 1);
-        assert_eq!(player_rate, Some(220_000));
+        assert_eq!(player_rate, Some(199_750));
 
         cdp.set_downlink(0);
         let mut detached = false;

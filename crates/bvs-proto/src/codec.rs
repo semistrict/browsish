@@ -1435,6 +1435,7 @@ pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
             channels,
             timestamp_us,
             data,
+            server_time_us,
         } => {
             w.u32(*stream_id);
             w.u8(*codec as u8);
@@ -1443,6 +1444,9 @@ pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
             w.u64(*timestamp_us);
             w.u32(data.len() as u32);
             w.bytes(data);
+            if *server_time_us != 0 {
+                w.u64(*server_time_us);
+            }
             MSG_AUDIO_CHUNK
         }
         ServerMessage::FindResult {
@@ -1548,10 +1552,14 @@ pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
             surface_id,
             config_seq,
             timestamp_us,
+            server_time_us,
         } => {
             w.u64(*surface_id);
             w.u32(*config_seq);
             w.u64(*timestamp_us);
+            if *server_time_us != 0 {
+                w.u64(*server_time_us);
+            }
             MSG_PRESENT_EXTERNAL_TEXTURE
         }
         ServerMessage::MultiplayerState {
@@ -1997,6 +2005,7 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
             let timestamp_us = r.u64()?;
             let len = r.u32()? as usize;
             let data = r.take(len)?.to_vec();
+            let server_time_us = if r.remaining() >= 8 { r.u64()? } else { 0 };
             Ok(ServerMessage::AudioChunk {
                 stream_id,
                 codec,
@@ -2004,6 +2013,7 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
                 channels,
                 timestamp_us,
                 data,
+                server_time_us,
             })
         }
         MSG_FIND_RESULT => Ok(ServerMessage::FindResult {
@@ -2095,11 +2105,18 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
                 description,
             })
         }
-        MSG_PRESENT_EXTERNAL_TEXTURE => Ok(ServerMessage::PresentExternalTexture {
-            surface_id: r.u64()?,
-            config_seq: r.u32()?,
-            timestamp_us: r.u64()?,
-        }),
+        MSG_PRESENT_EXTERNAL_TEXTURE => {
+            let surface_id = r.u64()?;
+            let config_seq = r.u32()?;
+            let timestamp_us = r.u64()?;
+            let server_time_us = if r.remaining() >= 8 { r.u64()? } else { 0 };
+            Ok(ServerMessage::PresentExternalTexture {
+                surface_id,
+                config_seq,
+                timestamp_us,
+                server_time_us,
+            })
+        }
         MSG_MULTIPLAYER_STATE => {
             let self_peer_id = r.u32()?;
             let max_seats = r.u8()?;
@@ -2181,6 +2198,43 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
         }
         other => Err(DecodeError::UnknownMessageType(other)),
     }
+}
+
+/// Appends a monotonic `server_time_us` trailer to an encoded `AudioChunk` or
+/// `PresentExternalTexture` envelope so viewers can lock video presentation to
+/// the audio master clock. Uncompressed frames are extended in O(1); zstd
+/// frames fall back to decode + re-encode.
+pub fn stamp_media_server_time(frame: &[u8], server_time_us: u64) -> Vec<u8> {
+    if server_time_us == 0 || frame.len() < 10 {
+        return frame.to_vec();
+    }
+    let msg_type = frame[3];
+    if msg_type != MSG_AUDIO_CHUNK && msg_type != MSG_PRESENT_EXTERNAL_TEXTURE {
+        return frame.to_vec();
+    }
+    let flags = frame[4];
+    if (flags & FLAG_ZSTD) == 0 {
+        let payload_len = u32::from_le_bytes(frame[6..10].try_into().unwrap()) as usize;
+        if frame.len() == 10 + payload_len {
+            let mut out = Vec::with_capacity(frame.len() + 8);
+            out.extend_from_slice(frame);
+            out.extend_from_slice(&server_time_us.to_le_bytes());
+            let new_len = (payload_len + 8) as u32;
+            out[6..10].copy_from_slice(&new_len.to_le_bytes());
+            return out;
+        }
+    }
+    if let Ok(mut msg) = decode_server_message(frame) {
+        match &mut msg {
+            ServerMessage::AudioChunk { server_time_us: ts, .. }
+            | ServerMessage::PresentExternalTexture { server_time_us: ts, .. } => {
+                *ts = server_time_us;
+                return encode_server_message(&msg);
+            }
+            _ => {}
+        }
+    }
+    frame.to_vec()
 }
 
 /// Unwrap and (if needed) zstd-decompress a server frame envelope using the
@@ -3354,9 +3408,23 @@ mod tests {
             channels: 2,
             timestamp_us: 20_000,
             data: vec![0xFC, 0x01, 0x02, 0x03],
+            server_time_us: 987_654,
         };
         assert_eq!(
             decode_server_message(&encode_server_message(&audio)).unwrap(),
+            audio
+        );
+        let unstamped_audio = encode_server_message(&ServerMessage::AudioChunk {
+            stream_id: 1,
+            codec: AudioCodec::Opus,
+            sample_rate: 48_000,
+            channels: 2,
+            timestamp_us: 20_000,
+            data: vec![0xFC, 0x01, 0x02, 0x03],
+            server_time_us: 0,
+        });
+        assert_eq!(
+            decode_server_message(&stamp_media_server_time(&unstamped_audio, 987_654)).unwrap(),
             audio
         );
         for withheld in [true, false] {
@@ -3540,11 +3608,22 @@ mod tests {
             surface_id: 0xD000_0001_0000_0002,
             config_seq: 3,
             timestamp_us: 1_234_567,
+            server_time_us: 4_567_890,
         };
         let encoded_present = encode_server_message(&present);
         assert_eq!(encoded_present[3], MSG_PRESENT_EXTERNAL_TEXTURE);
         assert!(is_media_message(encoded_present[3]));
         assert_eq!(decode_server_message(&encoded_present).unwrap(), present);
+        let unstamped_present = encode_server_message(&ServerMessage::PresentExternalTexture {
+            surface_id: 0xD000_0001_0000_0002,
+            config_seq: 3,
+            timestamp_us: 1_234_567,
+            server_time_us: 0,
+        });
+        assert_eq!(
+            decode_server_message(&stamp_media_server_time(&unstamped_present, 4_567_890)).unwrap(),
+            present
+        );
 
         let fb = ClientMessage::MediaFeedback {
             last_mile_kbps: 2400,
