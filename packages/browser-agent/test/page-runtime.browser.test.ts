@@ -780,4 +780,87 @@ describe("page runtime & on-page visual indicator", () => {
       for (const server of servers) server.close();
     }
   });
+
+  it("auto-scopes snapshots to visible aria-modal dialogs, supports --full and --selector, and adds row hints to duplicate buttons", async () => {
+    const page = await browser.newPage({ viewport: { width: 900, height: 600 } });
+    try {
+      await page.setContent(`
+        <!doctype html>
+        <html>
+          <head><title>Services</title></head>
+          <body>
+            <main>
+              <h1>Services</h1>
+              <table>
+                <tbody>
+                  <tr>
+                    <td>eu-west-payments-01</td>
+                    <td>eu-west</td>
+                    <td><button type="button" id="b1">Configure</button></td>
+                  </tr>
+                  <tr>
+                    <td>eu-west-payments-02</td>
+                    <td>eu-west</td>
+                    <td><button type="button" id="b2">Configure</button></td>
+                  </tr>
+                </tbody>
+              </table>
+              <div id="modal" role="dialog" aria-modal="true" aria-labelledby="m-title" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.4)">
+                <div style="background:#fff;width:300px;height:200px;margin:100px auto;padding:16px">
+                  <h2 id="m-title">Edit Service</h2>
+                  <button type="button" id="apply">Apply Changes</button>
+                </div>
+              </div>
+            </main>
+          </body>
+        </html>
+      `);
+      await page.addScriptTag({ content: runtimeJs });
+
+      // 1. Hidden modal does not hide the page; duplicate "Configure" buttons receive distinct `in:` row hints.
+      const base = await page.evaluate(() => window.__loopin!.snapshot(false, null, false));
+      expect(base.ok).toBe(true);
+      if (!base.ok || base.result.type !== "snapshot") throw new Error("expected snapshot");
+      expect(base.result.yaml).toContain('button "Configure"');
+      expect(base.result.yaml).toContain("in:eu-west-payments-01");
+      expect(base.result.yaml).toContain("in:eu-west-payments-02");
+      expect(base.result.note).toBeUndefined();
+
+      const b2Ref = /button "Configure" \[ref=(e\d+)\] \[hint="[^"]*eu-west-payments-02/.exec(base.result.yaml)?.[1];
+      expect(b2Ref).toBeTruthy();
+
+      // 2. Scoped --selector snapshot keeps refs outside the selector valid.
+      const scoped = await page.evaluate(() => window.__loopin!.snapshot(false, null, false, { selector: "h1" }));
+      expect(scoped.ok).toBe(true);
+      if (scoped.ok && scoped.result.type === "snapshot") {
+        expect(scoped.result.yaml).toContain('heading "Services"');
+        expect(scoped.result.yaml).not.toContain("Configure");
+      }
+      const clickAfterScope = await page.evaluate((ref) => window.__loopin!.click(ref, false), b2Ref!);
+      expect(clickAfterScope).toEqual({ ok: true });
+
+      // 3. Opening the visible aria-modal dialog auto-scopes snapshots to the modal only.
+      await page.evaluate(() => {
+        document.getElementById("modal")!.style.display = "block";
+      });
+      const modalSnap = await page.evaluate(() => window.__loopin!.snapshot(false, null, false));
+      expect(modalSnap.ok).toBe(true);
+      if (modalSnap.ok && modalSnap.result.type === "snapshot") {
+        expect(modalSnap.result.yaml).toContain('button "Apply Changes"');
+        expect(modalSnap.result.yaml).not.toContain("eu-west-payments-01");
+        expect(modalSnap.result.note).toContain('Scoped to modal dialog "Edit Service"');
+      }
+
+      // 4. Passing full: true includes the background page even while the modal is open.
+      const fullSnap = await page.evaluate(() => window.__loopin!.snapshot(false, null, false, { full: true }));
+      expect(fullSnap.ok).toBe(true);
+      if (fullSnap.ok && fullSnap.result.type === "snapshot") {
+        expect(fullSnap.result.yaml).toContain("eu-west-payments-01");
+        expect(fullSnap.result.yaml).toContain('button "Apply Changes"');
+        expect(fullSnap.result.note).toBeUndefined();
+      }
+    } finally {
+      await page.close();
+    }
+  });
 });

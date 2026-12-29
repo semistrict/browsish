@@ -134,6 +134,16 @@ export const BENCH_TASKS: readonly BenchTask[] = [
       'Open the URL. Across the "Storage" and "Networking" tabs (ignore Compute), find every SKU that has Region "eu-west", Tier "HA", and Status "GA". Then open the "Audit Submission" tab, enter the matching SKU codes sorted alphabetically and comma-separated (e.g. "NET-101, STR-202"), enter their exact combined Monthly USD total (integer), and click "Submit Audit".',
     maxTurns: 20,
   },
+  {
+    id: "spa-dup-actions",
+    suite: "spa",
+    title: "Services Table with 90 Identical Configure/Remove Buttons + Modal",
+    path: "/app/dup-actions",
+    seed: "dup-1",
+    prompt:
+      'Open the URL. In the services table, click "Configure" on the row for "eu-west-payments-02" (in region eu-west), then in the modal dialog change Status to "Active", Tier to "Tier 3", Rate Limit to "5000", and click "Apply Changes". Stop once saved.',
+    maxTurns: 20,
+  },
 
   // --- Part C: Real Public Live-Web Tasks (messy production DOMs, zero mocks) ---
   {
@@ -942,6 +952,119 @@ ${reportClientHelper(runId)}
 </html>`;
 }
 
+function renderDupActionsApp(runId: string): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Mesh Control — Regional Services</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; background: #f8fafc; color: #0f172a; }
+  header { background: #0f172a; color: #fff; padding: 14px 24px; }
+  main { padding: 16px 24px; }
+  table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid #e2e8f0; font-size: 13px; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid #e2e8f0; }
+  th { background: #f1f5f9; }
+  .modal-backdrop { position: fixed; inset: 0; background: rgba(15,23,42,.55); display: none; align-items: center; justify-content: center; z-index: 100; }
+  .modal-backdrop.open { display: flex; }
+  .modal { background: #fff; border-radius: 10px; padding: 20px; width: 400px; max-width: 92vw; }
+  .modal label { display: block; margin-top: 10px; font-size: 13px; font-weight: 600; }
+  .modal input, .modal select { width: 100%; padding: 7px; margin-top: 4px; box-sizing: border-box; }
+  button { cursor: pointer; padding: 5px 10px; border-radius: 6px; border: 1px solid #cbd5e1; background: #fff; margin-right: 4px; }
+  button.primary { background: #2563eb; color: #fff; border-color: #2563eb; }
+</style>
+</head>
+<body>
+<header><h1>Regional Services Directory</h1></header>
+<main>
+  <table>
+    <thead>
+      <tr><th>Service</th><th>Region</th><th>Status</th><th>Tier</th><th>Rate Limit</th><th>Actions</th></tr>
+    </thead>
+    <tbody id="svc-tbody"></tbody>
+  </table>
+</main>
+<div id="cfg-backdrop" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="cfg-title">
+  <div class="modal">
+    <h2 id="cfg-title">Configure Service</h2>
+    <p id="cfg-meta" style="font-size:13px;color:#475569"></p>
+    <label for="cfg-status">Status</label>
+    <select id="cfg-status">
+      <option value="Standby">Standby</option>
+      <option value="Active">Active</option>
+      <option value="Draining">Draining</option>
+    </select>
+    <label for="cfg-tier">Tier</label>
+    <select id="cfg-tier">
+      <option value="Tier 1">Tier 1</option>
+      <option value="Tier 2">Tier 2</option>
+      <option value="Tier 3">Tier 3</option>
+    </select>
+    <label for="cfg-limit">Rate Limit</label>
+    <input id="cfg-limit" type="number" />
+    <div style="margin-top:16px;display:flex;gap:8px;justify-content:flex-end">
+      <button type="button" id="cfg-cancel">Cancel</button>
+      <button type="button" id="cfg-save" class="primary">Apply Changes</button>
+    </div>
+  </div>
+</div>
+<script>
+${reportClientHelper(runId)}
+(function() {
+  var regions = ['us-east', 'us-west', 'eu-west', 'eu-central', 'ap-south'];
+  var kinds = ['auth', 'ledger', 'payments', 'webhooks', 'search', 'ingest', 'billing', 'notify', 'router'];
+  var services = [];
+  for (var i = 0; i < 89; i++) {
+    var reg = regions[i % regions.length];
+    var kind = kinds[(i * 3) % kinds.length];
+    var num = String((i % 9) + 1).padStart(2, '0');
+    var name = reg + '-' + kind + '-' + num + '-r' + (i + 1);
+    services.push({ name: name, region: reg, status: i % 2 === 0 ? 'Active' : 'Standby', tier: 'Tier ' + ((i % 2) + 1), limit: 1000 + (i % 5) * 500 });
+  }
+  services.splice(54, 0, { name: 'eu-west-payments-02', region: 'eu-west', status: 'Standby', tier: 'Tier 1', limit: 1500 });
+  var editing = null;
+  var tbody = document.getElementById('svc-tbody');
+  function render() {
+    tbody.innerHTML = '';
+    var frag = document.createDocumentFragment();
+    services.forEach(function(s) {
+      var tr = document.createElement('tr');
+      tr.innerHTML =
+        '<td>' + s.name + '</td><td>' + s.region + '</td><td>' + s.status + '</td><td>' + s.tier + '</td><td>' + s.limit + '</td>' +
+        '<td><button type="button" class="cfg-btn">Configure</button><button type="button" class="rm-btn">Remove</button></td>';
+      tr.querySelector('.cfg-btn').addEventListener('click', function() {
+        editing = s;
+        document.getElementById('cfg-title').textContent = 'Configure ' + s.name;
+        document.getElementById('cfg-meta').textContent = 'Region: ' + s.region;
+        document.getElementById('cfg-status').value = s.status;
+        document.getElementById('cfg-tier').value = s.tier;
+        document.getElementById('cfg-limit').value = String(s.limit);
+        document.getElementById('cfg-backdrop').classList.add('open');
+      });
+      frag.appendChild(tr);
+    });
+    tbody.appendChild(frag);
+  }
+  document.getElementById('cfg-cancel').addEventListener('click', function() {
+    document.getElementById('cfg-backdrop').classList.remove('open');
+  });
+  document.getElementById('cfg-save').addEventListener('click', function() {
+    if (!editing) return;
+    editing.status = document.getElementById('cfg-status').value;
+    editing.tier = document.getElementById('cfg-tier').value;
+    editing.limit = Number(document.getElementById('cfg-limit').value);
+    document.getElementById('cfg-backdrop').classList.remove('open');
+    render();
+    var ok = editing.name === 'eu-west-payments-02' && editing.status === 'Active' && editing.tier === 'Tier 3' && editing.limit === 5000;
+    reportBench(ok, ok ? 'Updated eu-west-payments-02' : 'Wrong service or values', { name: editing.name, status: editing.status, tier: editing.tier, limit: editing.limit });
+  });
+  render();
+})();
+</script>
+</body>
+</html>`;
+}
+
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   for await (const chunk of req) {
@@ -1016,6 +1139,11 @@ export async function startBenchServer(): Promise<BenchServer> {
       if (pathname === "/app/docs-extract") {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
         res.end(renderDocsExtractApp(runId));
+        return;
+      }
+      if (pathname === "/app/dup-actions") {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(renderDupActionsApp(runId));
         return;
       }
 

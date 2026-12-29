@@ -32,6 +32,7 @@ describe("unified command manifest", () => {
     const published = new Set(PUBLISHED_MANIFEST.commands.map((entry) => entry.id));
     const withheld = BUILTIN_MANIFEST.commands.map((entry) => entry.id).filter((id) => !published.has(id));
     expect(withheld.sort()).toEqual([
+      "browser_batch",
       "browser_close_tab",
       "browser_revoke_site",
       "browser_stop_site",
@@ -131,6 +132,57 @@ describe("unified command manifest", () => {
     });
 
     expect(formatCliCommandHelp("loopin", report)).toContain("--include-url");
+
+    const snapshot = findManifestEntryByCli(BUILTIN_MANIFEST, "snapshot")!;
+    expect(parseCliArgsForEntry(snapshot, ["-i", "-c", "-s", "#main", "-d", "3", "--delta", "--full"])).toEqual({
+      ok: true,
+      value: {
+        params: {
+          onlyInteractive: true,
+          compact: true,
+          selector: "#main",
+          depth: 3,
+          delta: true,
+          full: true,
+        },
+        tab: undefined,
+        outFile: undefined,
+      },
+    });
+
+    const batch = findManifestEntryByCli(BUILTIN_MANIFEST, "batch")!;
+    expect(
+      parseCliArgsForEntry(batch, ["-"], {
+        readStdin: () => '[["type","e3","hello"],["select","e4","Admin"],["click","e9"]]',
+      }),
+    ).toEqual({
+      ok: true,
+      value: {
+        params: {
+          steps: [
+            { action: "type", ref: "e3", text: "hello" },
+            { action: "select", ref: "e4", values: ["Admin"] },
+            { action: "click", ref: "e9" },
+          ],
+        },
+        tab: undefined,
+        outFile: undefined,
+      },
+    });
+
+    const evaluate = findManifestEntryByCli(BUILTIN_MANIFEST, "eval")!;
+    expect(
+      parseCliArgsForEntry(evaluate, ["-"], {
+        readStdin: () => "() => document.title\n",
+      }),
+    ).toEqual({
+      ok: true,
+      value: {
+        params: { function: "() => document.title" },
+        tab: undefined,
+        outFile: undefined,
+      },
+    });
   });
 
   it("merges remote manifest entries without allowing built-in or reserved command shadowing", () => {

@@ -1,6 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import {
+  BatchStepSchema,
   BrowserInventoryReportSchema,
   BrowserPrefixSchema,
   CreateProblemReportResponseSchema,
@@ -24,6 +25,48 @@ import { formatReportCreated, type ReportProblemInput } from "./reports";
 
 function toKebabCase(name: string): string {
   return name.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`);
+}
+
+function normalizeBatchStepShorthand(raw: unknown): unknown {
+  if (!Array.isArray(raw) || raw.length === 0 || typeof raw[0] !== "string") return raw;
+  const [cmd, ...rest] = raw.map((item) => (typeof item === "string" ? item : String(item)));
+  switch (cmd) {
+    case "click":
+      return rest[0]?.startsWith("#") || rest[0]?.startsWith(".") || rest[0]?.includes("[")
+        ? { action: "click", selector: rest[0], ...(rest.includes("--double") ? { doubleClick: true } : {}) }
+        : { action: "click", ref: rest[0], ...(rest.includes("--double") ? { doubleClick: true } : {}) };
+    case "hover":
+      return { action: "hover", ref: rest[0] };
+    case "type":
+    case "fill":
+      return {
+        action: "type",
+        ref: rest[0],
+        text: rest[1] ?? "",
+        ...(rest.includes("--submit") ? { submit: true } : {}),
+        ...(rest.includes("--slowly") ? { slowly: true } : {}),
+      };
+    case "select":
+    case "select-option":
+      return { action: "select", ref: rest[0], values: rest.slice(1) };
+    case "press":
+      return { action: "press", key: rest[0] };
+    case "navigate":
+    case "open":
+      return { action: "navigate", url: rest[0] };
+    case "wait": {
+      const step: Record<string, unknown> = { action: "wait" };
+      for (let i = 0; i < rest.length; i += 1) {
+        if (rest[i] === "--text" && rest[i + 1]) step.text = rest[++i];
+        else if (rest[i] === "--text-gone" && rest[i + 1]) step.textGone = rest[++i];
+        else if (rest[i] === "--time" && rest[i + 1]) step.time = Number(rest[++i]);
+        else if (!Number.isNaN(Number(rest[i]))) step.time = Number(rest[i]);
+      }
+      return step;
+    }
+    default:
+      return raw;
+  }
 }
 
 export function cliFlagName(param: CommandParamSpec): string {
@@ -61,6 +104,8 @@ function zodForParam(param: CommandParamSpec): z.ZodTypeAny {
     schema = z.boolean();
   } else if (param.type === "form_fields") {
     schema = z.array(FormFieldSchema).min(1).max(50);
+  } else if (param.type === "batch_steps") {
+    schema = z.array(BatchStepSchema).min(1).max(30);
   } else {
     schema = z.array(z.string());
   }
@@ -221,6 +266,25 @@ export function parseCliArgsForEntry(
         return {
           ok: false,
           message: `--${cliFlagName(param)} expects valid JSON array of form fields: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+      return { ok: true };
+    }
+    if (param.type === "batch_steps") {
+      try {
+        const parsed = JSON.parse(resolved) as unknown;
+        const rawList =
+          parsed && typeof parsed === "object" && !Array.isArray(parsed) && "steps" in parsed
+            ? (parsed as { steps: unknown }).steps
+            : parsed;
+        if (!Array.isArray(rawList)) {
+          return { ok: false, message: "batch expects a JSON array of steps" };
+        }
+        rawValues[param.name] = rawList.map(normalizeBatchStepShorthand);
+      } catch (err) {
+        return {
+          ok: false,
+          message: `--${cliFlagName(param)} expects valid JSON array of batch steps: ${err instanceof Error ? err.message : String(err)}`,
         };
       }
       return { ok: true };

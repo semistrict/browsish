@@ -8,6 +8,7 @@ import { BENCH_TASKS, startBenchServer, type BenchResult, type BenchTask } from 
 
 const execFileAsync = promisify(execFile);
 
+type ProviderName = "codex" | "claude";
 type ArmName = "loopin-cli" | "loopin-mcp" | "playwright-mcp" | "agent-browser";
 const ALL_ARMS: readonly ArmName[] = ["loopin-cli", "loopin-mcp", "playwright-mcp", "agent-browser"];
 
@@ -48,28 +49,37 @@ interface RunMetrics {
 }
 
 function parseCliFlags(argv: readonly string[]): {
+  provider: ProviderName;
   arms: ArmName[];
   tasks: BenchTask[];
   model: string;
+  effort: string;
   outPath: string;
   skipMicro: boolean;
   resume: boolean;
 } {
-  let armsArg = ALL_ARMS.join(",");
+  let provider: ProviderName = "codex";
+  let armsArg = "loopin-cli,agent-browser";
   let tasksArg = "all";
-  let model = "claude-haiku-4-5-20251001";
+  let model = "";
+  let effort = "low";
   let outPath = `/tmp/loopin-bench-results/run-${Date.now()}.json`;
   let skipMicro = false;
   let resume = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === "--arms" && argv[i + 1]) {
+    if (arg === "--provider" && argv[i + 1]) {
+      const p = argv[++i]!.trim();
+      if (p === "codex" || p === "claude") provider = p;
+    } else if (arg === "--arms" && argv[i + 1]) {
       armsArg = argv[++i]!;
     } else if (arg === "--tasks" && argv[i + 1]) {
       tasksArg = argv[++i]!;
     } else if (arg === "--model" && argv[i + 1]) {
       model = argv[++i]!;
+    } else if (arg === "--effort" && argv[i + 1]) {
+      effort = argv[++i]!;
     } else if (arg === "--out" && argv[i + 1]) {
       outPath = argv[++i]!;
     } else if (arg === "--skip-micro") {
@@ -77,6 +87,10 @@ function parseCliFlags(argv: readonly string[]): {
     } else if (arg === "--resume") {
       resume = true;
     }
+  }
+
+  if (!model) {
+    model = provider === "codex" ? "gpt-6.2-sol" : "claude-haiku-4-5-20251001";
   }
 
   const arms = armsArg
@@ -94,7 +108,7 @@ function parseCliFlags(argv: readonly string[]): {
     tasks = BENCH_TASKS.filter((t) => wanted.has(t.id));
   }
 
-  return { arms, tasks, model, outPath, skipMicro, resume };
+  return { provider, arms, tasks, model, effort, outPath, skipMicro, resume };
 }
 
 function systemPromptForArm(arm: ArmName): string {
@@ -102,18 +116,21 @@ function systemPromptForArm(arm: ArmName): string {
     case "loopin-cli":
       return [
         "You are a fast, accurate browser automation agent using the `loopin` CLI via Bash.",
+        "Every page-changing action automatically returns a compact post-action snapshot delta (or the active modal dialog when one opens).",
         "Available commands (always prefer concise commands):",
-        "  loopin navigate <url>                  # navigate current tab to url",
+        "  loopin navigate <url>                  # navigate current tab to url (returns snapshot)",
         "  loopin open <url>                      # open url in a new tab",
-        "  loopin snapshot [--interactive] [--include <pat>]",
-        "  loopin click <ref> --element <desc>    # click element ref (or --selector <css> fallback when an element has no ARIA ref)",
+        "  loopin snapshot [-i] [-c] [-s <css>] [-d <n>] [--delta] [--full] [--include <pat>]",
+        "  loopin click <ref> --element <desc>    # click element ref (or --selector <css> fallback)",
         "  loopin type <ref> <text> --element <desc> [--submit]  # replaces existing text automatically",
         "  loopin select-option <ref> <val...> --element <desc>",
-        "  loopin fill-form '<json-fields>'       # batch multiple textbox/checkbox/radio/combobox fields in one call, e.g. '[{\"ref\":\"e5\",\"type\":\"checkbox\",\"value\":true}]'",
+        "  loopin fill-form '<json-fields>'       # batch textbox/checkbox/radio/combobox fields in one call",
+        "  loopin batch '<json-steps>'            # run multiple actions in one round-trip, e.g. '[[\"select\",\"e3\",\"Active\"],[\"type\",\"e5\",\"5000\"],[\"click\",\"e9\"]]' (or `-` from stdin)",
         "  loopin press <key>",
         "  loopin wait --text <str> | --time <sec>",
-        "  loopin eval '<js-fn>'                  # sandboxed JS: read DOM snapshot or use async () => { await page.querySelector(...).click() }",
-        "Notes: `loopin navigate <url>` reuses the active tab and returns a snapshot directly. Refs go stale after DOM mutations. You may chain independent actions or use `loopin eval` when helpful.",
+        "  loopin eval '<js-fn>'                  # or `loopin eval - <<'EOF'` (sandboxed JS: read DOM or `async () => { const el = await page.querySelector(css); await el.click(); }`)",
+        "Notes: Duplicate-named buttons carry `[hint=\"in:...\"]` row context; open modal dialogs auto-scope snapshots; `--include <pat>` keeps matched row subtrees.",
+        "Do NOT read any local SKILL.md or skill files; all commands you need are listed right here.",
         "Finish as soon as the task is completed on the page and report briefly.",
       ].join("\n");
 
@@ -121,31 +138,36 @@ function systemPromptForArm(arm: ArmName): string {
       return [
         "You are a fast, accurate browser automation agent using the Loopin MCP browser tools.",
         "Start by navigating the active tab with `browser_navigate` (or `browser_open_tab` if needed) to the target URL, inspect the page with `browser_snapshot` (use `onlyInteractive: true` or `includePatterns` on large pages if helpful), and interact using `browser_click`, `browser_type`, `browser_fill_form`, `browser_select_option`, `browser_press_key`, `browser_wait_for`, or `browser_evaluate`.",
-        "Finish as soon as the task is completed on the page and report briefly.",
+        "Do NOT read any local SKILL.md or skill files; all commands you need are listed right here.",
+    "Finish as soon as the task is completed on the page and report briefly.",
       ].join("\n");
 
     case "playwright-mcp":
       return [
         "You are a fast, accurate browser automation agent using the Playwright MCP browser tools.",
         "Start by navigating to the target URL with `browser_navigate`, inspect the page with `browser_snapshot`, and interact using the Playwright MCP tools (`browser_click`, `browser_type`, `browser_fill_form`, `browser_select_option`, `browser_press_key`, `browser_wait_for`, `browser_evaluate`).",
-        "Finish as soon as the task is completed on the page and report briefly.",
+        "Do NOT read any local SKILL.md or skill files; all commands you need are listed right here.",
+    "Finish as soon as the task is completed on the page and report briefly.",
       ].join("\n");
 
     case "agent-browser":
       return [
         "You are a fast, accurate browser automation agent using the `agent-browser` CLI via Bash.",
+        "`AGENT_BROWSER_OBSERVE=1` is enabled, so every page-changing action automatically settles triggered requests and returns a compact post-action snapshot delta.",
         "Available commands:",
         "  agent-browser open <url>               # navigate to url",
-        "  agent-browser snapshot [-i] [-c]       # accessibility tree with @eN refs (-i interactive only, -c compact)",
-        "  agent-browser click @e1                # click ref or selector",
-        "  agent-browser fill @e1 <text>          # clear and fill input",
+        "  agent-browser snapshot [-i] [-c] [-s <css>] [-d <depth>] [--delta] # accessibility tree with @eN refs (-i interactive, -c compact)",
+        "  agent-browser click @e1                # click ref or selector (returns observation delta)",
+        "  agent-browser fill @e1 <text>          # clear and fill input (returns observation delta)",
         "  agent-browser type @e1 <text>          # type into input",
         "  agent-browser select @e1 <val>         # select dropdown option",
         "  agent-browser check @e1 / uncheck @e1",
         "  agent-browser press <key>",
-        "  agent-browser wait <ms|selector>",
-        "  agent-browser eval <js>",
-        "Finish as soon as the task is completed on the page and report briefly.",
+        "  agent-browser wait --text <str> | <ms|selector>",
+        "  agent-browser batch --bail             # pipe JSON array of command arrays on stdin",
+        "  agent-browser eval --stdin             # run JS via stdin heredoc",
+        "Do NOT read any local SKILL.md or skill files; all commands you need are listed right here.",
+    "Finish as soon as the task is completed on the page and report briefly.",
       ].join("\n");
   }
 }
@@ -228,6 +250,7 @@ async function runClaudeArm(opts: {
     }
   } else if (arm === "agent-browser") {
     args.push("--tools", "Bash", "--allowedTools", "Bash");
+    env.AGENT_BROWSER_OBSERVE = "1";
   } else if (arm === "loopin-mcp") {
     if (!loopinEnv) throw new Error("loopinEnv required for loopin-mcp");
     writeFileSync(
@@ -404,6 +427,212 @@ async function runClaudeArm(opts: {
   };
 }
 
+async function runCodexArm(opts: {
+  arm: ArmName;
+  task: BenchTask;
+  url: string;
+  model: string;
+  effort: string;
+  loopinEnv?: LoopinBenchEnv;
+  workDir: string;
+  wrapperBinDir?: string;
+}): Promise<{
+  metrics: Omit<RunMetrics, "passed" | "rawReward" | "reason" | "benchDetails">;
+}> {
+  const { arm, task, url, model, effort, loopinEnv, workDir, wrapperBinDir } = opts;
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  delete env.CODEX_THREAD_ID;
+
+  const args: string[] = [
+    "exec",
+    "--ignore-user-config",
+    "--ephemeral",
+    "--skip-git-repo-check",
+    "--dangerously-bypass-approvals-and-sandbox",
+    "--json",
+    "-m",
+    model,
+    "--effort",
+    effort,
+    "-C",
+    workDir,
+  ];
+
+  if (arm === "loopin-cli") {
+    if (wrapperBinDir) {
+      env.PATH = `${wrapperBinDir}:${env.PATH ?? ""}`;
+    }
+  } else if (arm === "agent-browser") {
+    env.AGENT_BROWSER_OBSERVE = "1";
+  } else if (arm === "loopin-mcp") {
+    if (!loopinEnv) throw new Error("loopinEnv required for loopin-mcp");
+    args.push(
+      "-c",
+      `mcp_servers.loopin.command=${JSON.stringify(process.execPath)}`,
+      "-c",
+      `mcp_servers.loopin.args=${JSON.stringify([loopinEnv.cliBin, "mcp"])}`,
+      "-c",
+      `mcp_servers.loopin.env=${JSON.stringify(loopinEnv.cliEnv)}`,
+    );
+  } else if (arm === "playwright-mcp") {
+    args.push(
+      "-c",
+      `mcp_servers.playwright.command="npx"`,
+      "-c",
+      `mcp_servers.playwright.args=["-y","@playwright/mcp","--headless","--viewport-size","1280x900"]`,
+    );
+  }
+  args.push("-");
+
+  const fullPrompt = `${systemPromptForArm(arm)}\n\nTarget URL: ${url}\n\nTask: ${task.prompt}`;
+  const t0 = performance.now();
+  const stdoutLines: string[] = [];
+  let stderrText = "";
+
+  await new Promise<void>((resolveProc, rejectProc) => {
+    const child = spawn("codex", args, {
+      cwd: workDir,
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const timeout = setTimeout(() => {
+      child.kill("SIGKILL");
+      rejectProc(new Error(`Codex timed out after 180s on ${arm}/${task.id}`));
+    }, 180_000);
+
+    let buf = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      let nl = buf.indexOf("\n");
+      while (nl !== -1) {
+        const line = buf.slice(0, nl).trim();
+        if (line) stdoutLines.push(line);
+        buf = buf.slice(nl + 1);
+        nl = buf.indexOf("\n");
+      }
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderrText += chunk.toString("utf8");
+    });
+    child.on("error", (err) => {
+      clearTimeout(timeout);
+      rejectProc(err);
+    });
+    child.on("close", () => {
+      clearTimeout(timeout);
+      if (buf.trim()) stdoutLines.push(buf.trim());
+      resolveProc();
+    });
+    child.stdin.write(fullPrompt);
+    child.stdin.end();
+  });
+
+  const wallMs = Math.round(performance.now() - t0);
+  const trace: ToolTraceEntry[] = [];
+  const toolBreakdown: Record<string, number> = {};
+  let toolResultChars = 0;
+  let maxToolResultChars = 0;
+  let toolErrors = 0;
+  let turns = 0;
+  let inputTokens = 0;
+  let cacheCreationTokens = 0;
+  let cacheReadTokens = 0;
+  let outputTokens = 0;
+  let finalText = "";
+
+  for (const line of stdoutLines) {
+    let ev: Record<string, unknown>;
+    try {
+      ev = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+
+    if (ev.type === "item.completed" && ev.item && typeof ev.item === "object") {
+      const item = ev.item as Record<string, unknown>;
+      if (item.type === "command_execution") {
+        const cmd = typeof item.command === "string" ? item.command : "";
+        const out = typeof item.aggregated_output === "string" ? item.aggregated_output : "";
+        const exitCode = typeof item.exit_code === "number" ? item.exit_code : 0;
+        const key = classifyToolCall(arm, "Bash", { command: cmd });
+        toolBreakdown[key] = (toolBreakdown[key] ?? 0) + 1;
+        const len = out.length;
+        toolResultChars += len;
+        if (len > maxToolResultChars) maxToolResultChars = len;
+        const isErr = exitCode !== 0 || /^Error \[/.test(out.trim());
+        if (isErr) toolErrors += 1;
+        trace.push({
+          index: trace.length + 1,
+          name: key,
+          inputSummary: cmd.replace(/\s+/g, " ").slice(0, 140),
+          resultChars: len,
+          isError: isErr,
+          ...(isErr ? { errorPreview: out.slice(0, 180) } : {}),
+        });
+      } else if (item.type === "mcp_tool_call") {
+        const toolName = typeof item.tool === "string" ? item.tool : "mcp";
+        const out = typeof item.result === "string" ? item.result : JSON.stringify(item.result ?? "");
+        const isErr = Boolean(item.error);
+        toolBreakdown[toolName] = (toolBreakdown[toolName] ?? 0) + 1;
+        const len = out.length;
+        toolResultChars += len;
+        if (len > maxToolResultChars) maxToolResultChars = len;
+        if (isErr) toolErrors += 1;
+        trace.push({
+          index: trace.length + 1,
+          name: toolName,
+          inputSummary: JSON.stringify(item.arguments ?? {}).slice(0, 140),
+          resultChars: len,
+          isError: isErr,
+          ...(isErr ? { errorPreview: String(item.error).slice(0, 180) } : {}),
+        });
+      } else if (item.type === "agent_message" && typeof item.text === "string") {
+        finalText = item.text.slice(0, 1200);
+      }
+    } else if (ev.type === "turn.completed" && ev.usage && typeof ev.usage === "object") {
+      turns += 1;
+      const usage = ev.usage as Record<string, unknown>;
+      inputTokens += Number(usage.input_tokens ?? 0);
+      cacheReadTokens += Number(usage.cached_input_tokens ?? 0);
+      cacheCreationTokens += Number(usage.cache_write_input_tokens ?? 0);
+      outputTokens += Number(usage.output_tokens ?? 0);
+    }
+  }
+
+  if (turns === 0 && stderrText) {
+    finalText = `STDERR: ${stderrText.slice(0, 300)}`;
+  }
+
+  // Codex reports `input_tokens` inclusive of `cached_input_tokens`; store uncached in `inputTokens`
+  // so `totalContextTokens = inputTokens + cacheCreationTokens + cacheReadTokens + outputTokens` matches Claude's accounting.
+  const uncachedInputTokens = Math.max(0, inputTokens - cacheReadTokens);
+
+  return {
+    metrics: {
+      arm,
+      taskId: task.id,
+      suite: task.suite,
+      turns: Math.max(turns, trace.length),
+      toolCalls: trace.length,
+      toolErrors,
+      toolResultChars,
+      maxToolResultChars,
+      inputTokens: uncachedInputTokens,
+      cacheCreationTokens,
+      cacheReadTokens,
+      outputTokens,
+      totalContextTokens: inputTokens + outputTokens,
+      costUsd: 0,
+      durationMs: wallMs,
+      apiDurationMs: 0,
+      nonApiDurationMs: wallMs,
+      toolBreakdown,
+      trace,
+      finalText,
+    },
+  };
+}
+
 async function runMicroBench(
   benchOrigin: string,
   loopinEnv: LoopinBenchEnv | undefined,
@@ -411,15 +640,22 @@ async function runMicroBench(
   const results: Record<string, unknown> = {};
   const catalogUrl = `${benchOrigin}/app/catalog?runId=micro-1`;
   const tableUrl = `${benchOrigin}/app/admin-table?runId=micro-2`;
+  const dupUrl = `${benchOrigin}/app/dup-actions?runId=micro-3`;
 
   if (loopinEnv) {
     await loopinEnv.resetForTask();
     const navCat = await loopinEnv.runCli("navigate", catalogUrl);
     const snapCatFull = await loopinEnv.runCli("snapshot");
     const snapCatInter = await loopinEnv.runCli("snapshot", "--interactive");
+    const modalRef = /Select [^\n]+\[ref=(e\d+)\]/.exec(snapCatInter.stdout)?.[1];
+    const modalClick = modalRef ? await loopinEnv.runCli("click", modalRef, "--element", "Select product") : null;
+    const snapModalFull = modalRef ? await loopinEnv.runCli("snapshot") : null;
     const navTbl = await loopinEnv.runCli("navigate", tableUrl);
     const snapTblFull = await loopinEnv.runCli("snapshot");
     const snapTblInter = await loopinEnv.runCli("snapshot", "--interactive");
+    const snapTblCompact = await loopinEnv.runCli("snapshot", "-i", "-c");
+    const navDup = await loopinEnv.runCli("navigate", dupUrl);
+    const snapDupInter = await loopinEnv.runCli("snapshot", "-i", "-c");
     const evalTbl = await loopinEnv.runCli("eval", "() => document.querySelectorAll('tbody tr').length");
     results["loopin-cli"] = {
       catalogNavigateMs: navCat.ms,
@@ -428,31 +664,44 @@ async function runMicroBench(
       catalogSnapshotFullChars: snapCatFull.stdout.length,
       catalogSnapshotInteractiveMs: snapCatInter.ms,
       catalogSnapshotInteractiveChars: snapCatInter.stdout.length,
+      catalogModalClickChars: modalClick?.stdout.length ?? -1,
+      catalogModalSnapshotChars: snapModalFull?.stdout.length ?? -1,
       tableNavigateMs: navTbl.ms,
       tableNavigateChars: navTbl.stdout.length,
       tableSnapshotFullMs: snapTblFull.ms,
       tableSnapshotFullChars: snapTblFull.stdout.length,
       tableSnapshotInteractiveMs: snapTblInter.ms,
       tableSnapshotInteractiveChars: snapTblInter.stdout.length,
+      tableSnapshotCompactChars: snapTblCompact.stdout.length,
+      dupNavigateChars: navDup.stdout.length,
+      dupSnapshotInteractiveChars: snapDupInter.stdout.length,
       tableEvalMs: evalTbl.ms,
     };
   }
 
-  // agent-browser micro-bench
+  // agent-browser micro-bench (v0.45.1+ with --observe)
   try {
     await execFileAsync("agent-browser", ["close", "--all"]).catch(() => {});
     const runAb = async (...args: string[]) => {
       const t0 = performance.now();
-      const res = await execFileAsync("agent-browser", args, { timeout: 20_000 });
+      const res = await execFileAsync("agent-browser", args, {
+        timeout: 20_000,
+        env: { ...process.env, AGENT_BROWSER_OBSERVE: "1" },
+      });
       return { stdout: res.stdout, ms: Math.round(performance.now() - t0) };
     };
     const openCat = await runAb("open", catalogUrl);
     const snapCatFull = await runAb("snapshot");
     const snapCatInter = await runAb("snapshot", "-i");
     const snapCatCompact = await runAb("snapshot", "-i", "-c");
+    const modalRef = /Select [^\n]+\[ref=(e\d+)\]/.exec(snapCatCompact.stdout)?.[1];
+    const modalClick = modalRef ? await runAb("click", `@${modalRef}`) : null;
+    const snapModalFull = modalRef ? await runAb("snapshot") : null;
     const openTbl = await runAb("open", tableUrl);
     const snapTblFull = await runAb("snapshot");
     const snapTblInter = await runAb("snapshot", "-i");
+    const openDup = await runAb("open", dupUrl);
+    const snapDupInter = await runAb("snapshot", "-i", "-c");
     const evalTbl = await runAb("eval", "document.querySelectorAll('tbody tr').length");
     await execFileAsync("agent-browser", ["close", "--all"]).catch(() => {});
     results["agent-browser"] = {
@@ -464,11 +713,15 @@ async function runMicroBench(
       catalogSnapshotInteractiveChars: snapCatInter.stdout.length,
       catalogSnapshotCompactMs: snapCatCompact.ms,
       catalogSnapshotCompactChars: snapCatCompact.stdout.length,
+      catalogModalClickChars: modalClick?.stdout.length ?? -1,
+      catalogModalSnapshotChars: snapModalFull?.stdout.length ?? -1,
       tableOpenMs: openTbl.ms,
       tableSnapshotFullMs: snapTblFull.ms,
       tableSnapshotFullChars: snapTblFull.stdout.length,
       tableSnapshotInteractiveMs: snapTblInter.ms,
       tableSnapshotInteractiveChars: snapTblInter.stdout.length,
+      dupOpenChars: openDup.stdout.length,
+      dupSnapshotInteractiveChars: snapDupInter.stdout.length,
       tableEvalMs: evalTbl.ms,
     };
   } catch (err) {
@@ -483,39 +736,40 @@ function printSummaryTable(runs: readonly RunMetrics[], arms: readonly ArmName[]
   const taskIds = [...new Set(runs.map((r) => r.taskId))];
   for (const taskId of taskIds) {
     console.log(`\nTask: ${taskId}`);
-    console.log("  Arm             | Pass | Turns | Tools | Err | ResultKB | MaxKB | CostUSD | Wall(s) | NonAPI(s)");
-    console.log("  ----------------|------|-------|-------|-----|----------|-------|---------|---------|----------");
+    console.log("  Arm             | Pass | Tools | Err | ResultKB | MaxKB | TotalTok | UncachedIn | OutTok | Wall(s)");
+    console.log("  ----------------|------|-------|-----|----------|-------|----------|------------|--------|--------");
     for (const arm of arms) {
       const r = runs.find((x) => x.taskId === taskId && x.arm === arm);
       if (!r) continue;
       console.log(
-        `  ${arm.padEnd(15)} | ${(r.passed ? "PASS" : "FAIL").padEnd(4)} | ${String(r.turns).padStart(5)} | ${String(r.toolCalls).padStart(5)} | ${String(r.toolErrors).padStart(3)} | ${(r.toolResultChars / 1024).toFixed(1).padStart(8)} | ${(r.maxToolResultChars / 1024).toFixed(1).padStart(5)} | ${r.costUsd.toFixed(4).padStart(7)} | ${(r.durationMs / 1000).toFixed(1).padStart(7)} | ${(r.nonApiDurationMs / 1000).toFixed(1).padStart(9)}`,
+        `  ${arm.padEnd(15)} | ${(r.passed ? "PASS" : "FAIL").padEnd(4)} | ${String(r.toolCalls).padStart(5)} | ${String(r.toolErrors).padStart(3)} | ${(r.toolResultChars / 1024).toFixed(1).padStart(8)} | ${(r.maxToolResultChars / 1024).toFixed(1).padStart(5)} | ${String(r.totalContextTokens).padStart(8)} | ${String(r.inputTokens).padStart(10)} | ${String(r.outputTokens).padStart(6)} | ${(r.durationMs / 1000).toFixed(1).padStart(7)}`,
       );
     }
   }
 
   console.log("\n================ AGGREGATE BY ARM ================");
-  console.log("Arm             | Pass Rate | AvgTurns | AvgTools | AvgResKB | TotalCost | AvgWall(s) | AvgNonAPI(s)");
-  console.log("----------------|-----------|----------|----------|----------|-----------|------------|-------------");
+  console.log("Arm             | Pass Rate | AvgTools | AvgErr | AvgResKB | SumTotalTok | SumUncachedIn | SumOutTok | AvgWall(s)");
+  console.log("----------------|-----------|----------|--------|----------|-------------|---------------|-----------|-----------");
   for (const arm of arms) {
     const ar = runs.filter((r) => r.arm === arm);
     if (!ar.length) continue;
     const passed = ar.filter((r) => r.passed).length;
-    const avgTurns = ar.reduce((s, r) => s + r.turns, 0) / ar.length;
     const avgTools = ar.reduce((s, r) => s + r.toolCalls, 0) / ar.length;
+    const avgErr = ar.reduce((s, r) => s + r.toolErrors, 0) / ar.length;
     const avgResKb = ar.reduce((s, r) => s + r.toolResultChars, 0) / ar.length / 1024;
-    const totalCost = ar.reduce((s, r) => s + r.costUsd, 0);
+    const sumTotalTok = ar.reduce((s, r) => s + r.totalContextTokens, 0);
+    const sumUncached = ar.reduce((s, r) => s + r.inputTokens, 0);
+    const sumOut = ar.reduce((s, r) => s + r.outputTokens, 0);
     const avgWall = ar.reduce((s, r) => s + r.durationMs, 0) / ar.length / 1000;
-    const avgNonApi = ar.reduce((s, r) => s + r.nonApiDurationMs, 0) / ar.length / 1000;
     console.log(
-      `${arm.padEnd(15)} | ${`${passed}/${ar.length}`.padStart(9)} | ${avgTurns.toFixed(1).padStart(8)} | ${avgTools.toFixed(1).padStart(8)} | ${avgResKb.toFixed(1).padStart(8)} | $${totalCost.toFixed(3).padStart(8)} | ${avgWall.toFixed(1).padStart(10)} | ${avgNonApi.toFixed(1).padStart(12)}`,
+      `${arm.padEnd(15)} | ${`${passed}/${ar.length}`.padStart(9)} | ${avgTools.toFixed(1).padStart(8)} | ${avgErr.toFixed(1).padStart(6)} | ${avgResKb.toFixed(1).padStart(8)} | ${String(sumTotalTok).padStart(11)} | ${String(sumUncached).padStart(13)} | ${String(sumOut).padStart(9)} | ${avgWall.toFixed(1).padStart(10)}`,
     );
   }
 }
 
 async function main(): Promise<void> {
-  const { arms, tasks, model, outPath, skipMicro, resume } = parseCliFlags(process.argv.slice(2));
-  console.log(`Starting Browser-Use Benchmark: arms=[${arms.join(", ")}] tasks=${tasks.length} model=${model}`);
+  const { provider, arms, tasks, model, effort, outPath, skipMicro, resume } = parseCliFlags(process.argv.slice(2));
+  console.log(`Starting Browser-Use Benchmark: provider=${provider} arms=[${arms.join(", ")}] tasks=${tasks.length} model=${model}${provider === "codex" ? ` effort=${effort}` : ""}`);
 
   let existingRuns: RunMetrics[] = [];
   if (resume && existsSync(outPath)) {
@@ -576,15 +830,27 @@ async function main(): Promise<void> {
         const { runId, url } = server.createRun(task);
         process.stdout.write(`Running [${arm}] on ${task.id}... `);
 
-        const { metrics } = await runClaudeArm({
-          arm,
-          task,
-          url,
-          model,
-          loopinEnv,
-          workDir,
-          wrapperBinDir,
-        });
+        const { metrics } =
+          provider === "codex"
+            ? await runCodexArm({
+                arm,
+                task,
+                url,
+                model,
+                effort,
+                loopinEnv,
+                workDir,
+                wrapperBinDir,
+              })
+            : await runClaudeArm({
+                arm,
+                task,
+                url,
+                model,
+                loopinEnv,
+                workDir,
+                wrapperBinDir,
+              });
 
         if (arm === "agent-browser") {
           await execFileAsync("agent-browser", ["close", "--all"]).catch(() => {});
@@ -615,12 +881,12 @@ async function main(): Promise<void> {
         };
         runs.push(full);
         console.log(
-          `${full.passed ? "PASS" : "FAIL"} (${full.reason}) | turns=${full.turns} tools=${full.toolCalls} err=${full.toolErrors} resKB=${(full.toolResultChars / 1024).toFixed(1)} cost=$${full.costUsd.toFixed(4)} wall=${(full.durationMs / 1000).toFixed(1)}s`,
+          `${full.passed ? "PASS" : "FAIL"} (${full.reason}) | tools=${full.toolCalls} err=${full.toolErrors} resKB=${(full.toolResultChars / 1024).toFixed(1)} tok=${full.totalContextTokens} (uncached=${full.inputTokens} out=${full.outputTokens}) wall=${(full.durationMs / 1000).toFixed(1)}s`,
         );
 
         // Save incremental checkpoint after each run
         mkdirSync(dirname(resolve(outPath)), { recursive: true });
-        writeFileSync(outPath, JSON.stringify({ model, arms, microBench, runs }, null, 2));
+        writeFileSync(outPath, JSON.stringify({ provider, model, effort, arms, microBench, runs }, null, 2));
       }
     }
 

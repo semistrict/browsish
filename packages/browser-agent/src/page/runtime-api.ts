@@ -7,7 +7,7 @@ import type { EvaluationOutput, EvaluationSnapshot, ElementAction } from "./eval
 import type { ActivityKind } from "../state/activity";
 
 /** Bump whenever {@link LoopinPageRuntime} changes, so stale runtimes in open tabs get replaced. */
-export const PAGE_RUNTIME_VERSION = 14;
+export const PAGE_RUNTIME_VERSION = 15;
 
 /**
  * DOM event the runtime dispatches on `window` when the user presses Stop in the page overlay.
@@ -57,6 +57,16 @@ export interface FrameSnapshotData {
   /** Index path from `window.top`: `[]` for top frame, `[0]` for first child, `[0, 1]` for nested. */
   framePath: number[];
   iframes: ChildIframeInfo[];
+  /** Label of the topmost visible modal dialog when this frame auto-scoped to a modal. */
+  scopedModal?: string;
+}
+
+/** Optional scoping/compaction parameters passed to `snapshot` / `snapshotFrame`. */
+export interface PageSnapshotOptions {
+  selector?: string | null;
+  full?: boolean;
+  compact?: boolean;
+  depth?: number | null;
 }
 
 /** Geometry of an `<iframe>`'s visible content area in its owning frame's visual viewport. */
@@ -75,11 +85,13 @@ export interface LoopinPageRuntime {
     onlyInteractive: boolean,
     includePatterns: string[] | null,
     showIndicator?: boolean,
+    options?: PageSnapshotOptions | null,
   ): RuntimeActionResult<{ ok: true; result: TabCommandResult }>;
   /** Captures this frame's unfiltered ARIA snapshot (prefixing refs with `f{frameSeq}` when `frameSeq > 0`). */
   snapshotFrame(
     frameSeq: number,
     showIndicator?: boolean,
+    options?: PageSnapshotOptions | null,
   ): RuntimeActionResult<{ ok: true; frame: FrameSnapshotData }>;
   click(ref: string | null, doubleClick: boolean, label?: string, selector?: string | null): Promise<RuntimeActionResult>;
   hover(ref: string, label?: string): Promise<RuntimeActionResult>;

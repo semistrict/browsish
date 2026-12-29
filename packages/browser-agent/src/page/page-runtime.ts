@@ -5,13 +5,16 @@ import { isOnHosts } from "../site-access";
 import { prefixYamlRefs } from "../tabs/frame-snapshot";
 import { createSnapshotCapture } from "./evaluation-snapshot";
 import { evaluateJsInJs } from "virtual:loopin-native-evaluator";
+import { annotateSnapshotHints } from "./control-hints";
+import { findTopmostVisibleModal } from "./modal-scope";
 import { createPageIndicator, showFarewell } from "./page-indicator";
 import {
   PAGE_RUNTIME_VERSION,
   type ChildIframeInfo,
   type LoopinPageRuntime,
+  type PageSnapshotOptions,
 } from "./runtime-api";
-import { filterPlaywrightSnapshot } from "./snapshot-filter";
+import { filterPlaywrightSnapshot, pruneSnapshotNoise } from "./snapshot-filter";
 
 /**
  * The engine this runtime runs in, for the Playwright injected script's engine-specific
@@ -201,52 +204,6 @@ function collectChildIframes(refsByKey: ReadonlyMap<string, Element>): ChildIfra
   return iframes;
 }
 
-const UNNAMED_LEAF_REF_LINE =
-  /^(\s*-\s*(?:generic|button|link|img|menuitem|tab)\s+\[ref=([^\]]+)\](?:\s+\[[^\]]+\])*)$/;
-
-function domHintForElement(el: Element): string | null {
-  const direct =
-    el.getAttribute("aria-label") ||
-    el.getAttribute("title") ||
-    el.getAttribute("alt") ||
-    el.getAttribute("data-testid") ||
-    el.getAttribute("data-action");
-  if (direct && direct.trim()) return direct.trim().slice(0, 48);
-
-  const id = el.id?.trim();
-  if (id && id.length <= 40 && !/^[0-9a-f-]{16,}$/i.test(id)) {
-    return id;
-  }
-
-  const rawClass = typeof el.className === "string" ? el.className.trim() : "";
-  if (rawClass) {
-    const tokens = rawClass
-      .split(/\s+/)
-      .filter((t) => t.length >= 2 && t.length <= 32 && !/^(?:active|hover|focus|hide|hidden|show|open|selected|disabled|clicked)$/.test(t));
-    if (tokens.length > 0 && tokens.length <= 3) {
-      const joined = tokens.join(" ");
-      if (joined.length <= 40) return joined;
-    }
-  }
-  return null;
-}
-
-function annotateUnnamedRefs(yaml: string, refsByKey: ReadonlyMap<string, Element>): string {
-  if (!yaml || refsByKey.size === 0) return yaml;
-  return yaml
-    .split("\n")
-    .map((line) => {
-      const match = UNNAMED_LEAF_REF_LINE.exec(line);
-      if (!match) return line;
-      const el = refsByKey.get(match[2]!);
-      if (!el) return line;
-      const hint = domHintForElement(el);
-      if (!hint) return line;
-      return `${line} [hint=${JSON.stringify(hint)}]`;
-    })
-    .join("\n");
-}
-
 const USER_STOPPED: CommandError = { code: "TAB_NOT_FOUND", message: "User stopped sharing this tab." };
 
 function createRuntime(): LoopinPageRuntime {
@@ -326,46 +283,132 @@ function createRuntime(): LoopinPageRuntime {
     },
   });
 
-  const captureAriaFrame = (frameSeq: number) => {
+  const captureAriaFrame = (
+    frameSeq: number,
+    options?: PageSnapshotOptions | null,
+  ):
+    | { ok: true; yaml: string; iframes: ChildIframeInfo[]; scopedModal?: string }
+    | { ok: false; error: CommandError } => {
     if (!document.body) {
       lastRefs = new Map();
       return {
+        ok: true,
         yaml: "",
         iframes: [] as ChildIframeInfo[],
       };
     }
-    const { ariaSnapshot, refs } = getInjected().ariaSnapshotForRecorder();
-    const rawRefs = new Set<string>();
-    const nextRefs = new Map<string, Element>();
-    const prefix = frameSeq > 0 ? `f${frameSeq}` : "";
-    for (const [k, v] of refs.entries()) {
-      if (typeof v === "string" && k instanceof Element) {
-        rawRefs.add(v);
-        nextRefs.set(prefix + v, k);
-      } else if (typeof k === "string" && (v as unknown) instanceof Element) {
-        rawRefs.add(k);
-        nextRefs.set(prefix + k, v as unknown as Element);
+
+    const selector = options?.selector?.trim() || null;
+    let roots: Element[] = [document.body];
+    let scoped = false;
+    let scopedModal: string | undefined;
+
+    if (selector) {
+      try {
+        const matched = Array.from(document.querySelectorAll(selector));
+        if (matched.length === 0) {
+          return {
+            ok: false,
+            error: {
+              code: "ELEMENT_NOT_FOUND",
+              message: `No element matched snapshot selector ${JSON.stringify(selector)}.`,
+            },
+          };
+        }
+        roots = matched;
+        scoped = true;
+      } catch (err) {
+        return {
+          ok: false,
+          error: {
+            code: "EXECUTION_FAILED",
+            message: `Invalid CSS selector ${JSON.stringify(selector)}: ${err instanceof Error ? err.message : String(err)}`,
+          },
+        };
+      }
+    } else if (!isSubframe && !options?.full) {
+      const modal = findTopmostVisibleModal(document);
+      if (modal) {
+        roots = [modal.element];
+        scoped = true;
+        scopedModal = modal.label ?? "dialog";
       }
     }
-    lastRefs = nextRefs;
-    const yaml = annotateUnnamedRefs(prefixYamlRefs(ariaSnapshot, frameSeq, rawRefs), nextRefs);
+
+    const inj = getInjected();
+    const rawRefs = new Set<string>();
+    const scopedRefs = new Map<string, Element>();
+    const prefix = frameSeq > 0 ? `f${frameSeq}` : "";
+    const yamlBlocks: string[] = [];
+
+    const collectRefs = (refs: Map<Element, string>) => {
+      for (const [k, v] of refs.entries()) {
+        if (typeof v === "string" && k instanceof Element) {
+          rawRefs.add(v);
+          scopedRefs.set(prefix + v, k);
+        } else if (typeof k === "string" && (v as unknown) instanceof Element) {
+          rawRefs.add(k);
+          scopedRefs.set(prefix + k, v as unknown as Element);
+        }
+      }
+    };
+
+    if (!scoped && roots.length === 1 && roots[0] === document.body) {
+      const { ariaSnapshot, refs } = inj.ariaSnapshotForRecorder();
+      collectRefs(refs);
+      yamlBlocks.push(ariaSnapshot);
+    } else {
+      for (const root of roots) {
+        const chunk = inj.ariaSnapshot(root, { mode: "ai" });
+        if (inj._lastAriaSnapshotForQuery?.refs) {
+          collectRefs(inj._lastAriaSnapshotForQuery.refs);
+        }
+        if (chunk.trim()) yamlBlocks.push(chunk);
+      }
+    }
+
+    // Preserve connected refs outside the scope so scoped/modal snapshots never invalidate
+    // earlier valid refs on the rest of the page.
+    if (scoped) {
+      const merged = new Map<string, Element>();
+      for (const [ref, el] of lastRefs.entries()) {
+        if (el.isConnected) merged.set(ref, el);
+      }
+      for (const [ref, el] of scopedRefs.entries()) {
+        merged.set(ref, el);
+      }
+      lastRefs = merged;
+    } else {
+      lastRefs = scopedRefs;
+    }
+
+    const combined = yamlBlocks.join("\n");
+    const yaml = annotateSnapshotHints(prefixYamlRefs(combined, frameSeq, rawRefs), scopedRefs);
     return {
+      ok: true,
       yaml,
-      iframes: collectChildIframes(nextRefs),
+      iframes: collectChildIframes(scopedRefs),
+      ...(scopedModal ? { scopedModal } : {}),
     };
   };
 
   return {
     version: PAGE_RUNTIME_VERSION,
-    snapshot(onlyInteractive, includePatterns, showIndicator = true) {
-      const { yaml } = captureAriaFrame(0);
-      const filtered = filterPlaywrightSnapshot(yaml, {
+    snapshot(onlyInteractive, includePatterns, showIndicator = true, options = null) {
+      const captured = captureAriaFrame(0, options);
+      if (!captured.ok) return captured;
+      const filtered = filterPlaywrightSnapshot(pruneSnapshotNoise(captured.yaml), {
         onlyInteractive,
         includePatterns: includePatterns ?? undefined,
+        compact: options?.compact,
+        depth: options?.depth ?? undefined,
       });
       if (showIndicator) {
         indicator.showActivity({ kind: "query", label: "Reading page" });
       }
+      const note = captured.scopedModal
+        ? `Scoped to modal dialog ${JSON.stringify(captured.scopedModal)} (pass --full to include the background page).`
+        : undefined;
       return {
         ok: true,
         result: {
@@ -373,12 +416,14 @@ function createRuntime(): LoopinPageRuntime {
           url: window.location.href,
           title: document.title,
           yaml: filtered || "- document: (empty)",
+          ...(note ? { note } : {}),
         },
       };
     },
 
-    snapshotFrame(frameSeq, showIndicator = false) {
-      const { yaml, iframes } = captureAriaFrame(frameSeq);
+    snapshotFrame(frameSeq, showIndicator = false, options = null) {
+      const captured = captureAriaFrame(frameSeq, frameSeq === 0 ? options : null);
+      if (!captured.ok) return captured;
       if (showIndicator && !isSubframe) {
         indicator.showActivity({ kind: "query", label: "Reading page" });
       }
@@ -387,9 +432,10 @@ function createRuntime(): LoopinPageRuntime {
         frame: {
           url: window.location.href,
           title: document.title,
-          yaml,
+          yaml: captured.yaml,
           framePath: computeFramePath(),
-          iframes,
+          iframes: captured.iframes,
+          ...(captured.scopedModal ? { scopedModal: captured.scopedModal } : {}),
         },
       };
     },

@@ -1,9 +1,9 @@
 /**
- * Structural ARIA snapshot compaction and incremental action diffing.
+ * Structural ARIA snapshot compaction and incremental multi-hunk action diffing.
  *
  * Keeps huge real-world DOM snapshots within an agent-friendly context budget so clients
- * never truncate responses into unreadable stubs, and returns compact incremental diffs
- * after in-page actions instead of re-sending hundreds of unchanged DOM lines.
+ * never truncate responses into unreadable stubs, and returns compact multi-hunk `-`/`+`
+ * deltas after in-page actions instead of re-sending hundreds of unchanged DOM lines.
  */
 
 export const DEFAULT_SNAPSHOT_MAX_CHARS = 18_000;
@@ -13,6 +13,10 @@ export const DEFAULT_DIFF_MAX_CHARS = 12_000;
 const MIN_REPEAT_RUN_TO_COLLAPSE = 10;
 const KEEP_HEAD_ITEMS = 6;
 const KEEP_TAIL_ITEMS = 2;
+
+/** Bounds on Myers line-diff work so pathological huge DOMs stay under a few milliseconds. */
+const MAX_MYERS_LINES = 4_000;
+const MAX_MYERS_EDIT_DISTANCE = 128;
 
 const PROTECTED_ROLES = new Set([
   "dialog",
@@ -88,7 +92,7 @@ function collapseSiblingRuns(nodes: TreeNode[]): TreeNode[] {
       }
       const omitted = runLen - KEEP_HEAD_ITEMS - KEEP_TAIL_ITEMS;
       out.push({
-        line: `${" ".repeat(start.indent)}- ... (${omitted} more ${role} items omitted; filter page, use onlyInteractive/includePatterns, or browser_evaluate)`,
+        line: `${" ".repeat(start.indent)}- ... (${omitted} more ${role} items omitted; filter page, use --interactive/--selector/--include, or eval)`,
         indent: start.indent,
         children: [],
       });
@@ -130,7 +134,7 @@ function truncateAtLineBoundary(lines: readonly string[], maxChars: number): { y
     if (chars + line.length + 1 > budget && kept.length > 0) {
       const omitted = lines.length - i;
       kept.push(
-        `# ... (${omitted} more lines omitted to stay within context budget; use browser_snapshot with onlyInteractive/includePatterns, or browser_evaluate)`,
+        `# ... (${omitted} more lines omitted to stay within context budget; use --interactive/--selector/--include or eval)`,
       );
       return { yaml: kept.join("\n"), truncated: true };
     }
@@ -160,6 +164,144 @@ export function compactSnapshotYaml(
   return { yaml: bounded, compacted: true };
 }
 
+export interface DiffHunk {
+  /** 1-based line number in the previous snapshot where the hunk starts. */
+  startLine: number;
+  removed: string[];
+  added: string[];
+}
+
+/**
+ * Bounded Myers shortest-edit-script diff on line slices. Returns `null` if the inputs exceed
+ * line or edit-distance bounds so the caller can fall back cleanly.
+ */
+export function computeBoundedLineHunks(
+  prevLines: readonly string[],
+  nextLines: readonly string[],
+): DiffHunk[] | null {
+  const n = prevLines.length;
+  const m = nextLines.length;
+  if (Math.max(n, m) > MAX_MYERS_LINES) return null;
+
+  // Trim identical prefix and suffix before running Myers so common localized edits run in O(1).
+  let prefix = 0;
+  const minLen = Math.min(n, m);
+  while (prefix < minLen && prevLines[prefix] === nextLines[prefix]) prefix += 1;
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    prevLines[n - 1 - suffix] === nextLines[m - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+
+  const a = prevLines.slice(prefix, n - suffix);
+  const b = nextLines.slice(prefix, m - suffix);
+  const an = a.length;
+  const bm = b.length;
+  if (an === 0 && bm === 0) return [];
+  if (an === 0 || bm === 0) {
+    return [{ startLine: prefix + 1, removed: [...a], added: [...b] }];
+  }
+
+  const maxD = Math.min(MAX_MYERS_EDIT_DISTANCE, an + bm);
+  const offset = maxD;
+  const v = new Int32Array(2 * maxD + 1);
+  const trace: Int32Array[] = [];
+  let foundD = -1;
+
+  for (let d = 0; d <= maxD; d += 1) {
+    trace.push(v.slice());
+    for (let k = -d; k <= d; k += 2) {
+      let x: number;
+      if (k === -d || (k !== d && v[offset + k - 1]! < v[offset + k + 1]!)) {
+        x = v[offset + k + 1]!;
+      } else {
+        x = v[offset + k - 1]! + 1;
+      }
+      let y = x - k;
+      while (x < an && y < bm && a[x] === b[y]) {
+        x += 1;
+        y += 1;
+      }
+      v[offset + k] = x;
+      if (x >= an && y >= bm) {
+        foundD = d;
+        break;
+      }
+    }
+    if (foundD >= 0) break;
+  }
+
+  if (foundD < 0) return null;
+
+  // Backtrack edit operations on (a, b)
+  const edits: Array<{ op: "eq" | "del" | "ins"; oldIdx: number; text: string }> = [];
+  let x = an;
+  let y = bm;
+  for (let d = foundD; d > 0; d -= 1) {
+    const prevV = trace[d]!;
+    const k = x - y;
+    const prevK =
+      k === -d || (k !== d && prevV[offset + k - 1]! < prevV[offset + k + 1]!)
+        ? k + 1
+        : k - 1;
+    const prevX = prevV[offset + prevK]!;
+    const prevY = prevX - prevK;
+
+    while (x > prevX && y > prevY) {
+      x -= 1;
+      y -= 1;
+      edits.push({ op: "eq", oldIdx: prefix + x, text: a[x]! });
+    }
+    if (x === prevX) {
+      y -= 1;
+      edits.push({ op: "ins", oldIdx: prefix + x, text: b[y]! });
+    } else {
+      x -= 1;
+      edits.push({ op: "del", oldIdx: prefix + x, text: a[x]! });
+    }
+  }
+  while (x > 0 && y > 0) {
+    x -= 1;
+    y -= 1;
+    edits.push({ op: "eq", oldIdx: prefix + x, text: a[x]! });
+  }
+  edits.reverse();
+
+  // Group contiguous non-equal operations into hunks
+  const hunks: DiffHunk[] = [];
+  let current: DiffHunk | null = null;
+  for (const edit of edits) {
+    if (edit.op === "eq") {
+      if (current) {
+        hunks.push(current);
+        current = null;
+      }
+      continue;
+    }
+    if (!current) {
+      current = { startLine: edit.oldIdx + 1, removed: [], added: [] };
+    }
+    if (edit.op === "del") current.removed.push(edit.text);
+    else current.added.push(edit.text);
+  }
+  if (current) hunks.push(current);
+  return hunks;
+}
+
+function renderMultiHunkDelta(hunks: readonly DiffHunk[]): string {
+  const out: string[] = [
+    "# Page changes since previous snapshot (existing unchanged refs remain valid):",
+  ];
+  for (const hunk of hunks) {
+    out.push(`@@ line ${hunk.startLine}`);
+    for (const line of hunk.removed) out.push(`- ${line}`);
+    for (const line of hunk.added) out.push(`+ ${line}`);
+  }
+  return out.join("\n");
+}
+
 export interface DiffSnapshotResult {
   yaml: string;
   isDiff: boolean;
@@ -167,11 +309,12 @@ export interface DiffSnapshotResult {
 }
 
 /**
- * Computes a concise structural diff from `prevYaml` to `nextYaml` for post-action responses.
+ * Computes a concise structural delta from `prevYaml` to `nextYaml` for post-action responses
+ * and `snapshot --delta`.
  *
- * Returns valid ARIA YAML containing only changed/added lines (plus ancestor path context
- * and elision comments) so element `[ref=...]` tokens stay directly actionable. Falls back
- * to a compacted full snapshot when the majority of the page changed.
+ * Uses a bounded Myers multi-hunk `-`/`+` diff when edits are localized, falling back to an
+ * O(N) ancestor-contextual diff for large diffs, and falls back to a compacted full snapshot
+ * whenever the delta would exceed 70% of the full snapshot size.
  */
 export function diffSnapshotYaml(
   prevYaml: string,
@@ -190,7 +333,34 @@ export function diffSnapshotYaml(
   const prevLines = prevYaml.split("\n").filter((l) => l.trim() !== "");
   const nextLines = nextYaml.split("\n").filter((l) => l.trim() !== "");
 
-  // Fast common prefix & suffix trim (handles modals, drawers, checkbox toggles, form edits in O(N))
+  // Fast path: bounded multi-hunk Myers diff emits exact `-` / `+` hunks without ancestor bloat.
+  const hunks = computeBoundedLineHunks(prevLines, nextLines);
+  if (hunks !== null) {
+    if (hunks.length === 0) {
+      return {
+        yaml: "# (no page changes — existing refs remain valid)",
+        isDiff: true,
+        unchanged: true,
+      };
+    }
+    const addedCount = hunks.reduce((sum, h) => sum + h.added.length, 0);
+    const removedCount = hunks.reduce((sum, h) => sum + h.removed.length, 0);
+    const hunkDelta = renderMultiHunkDelta(hunks);
+    const fullCompacted = compactSnapshotYaml(nextYaml, fullMaxChars).yaml;
+
+    // Emit the multi-hunk delta only when it is meaningfully smaller (<70%) than a full snapshot
+    // and the majority of the page wasn't replaced.
+    if (
+      hunkDelta.length <= maxDiffChars &&
+      hunkDelta.length * 10 < fullCompacted.length * 7 &&
+      (nextLines.length === 0 || Math.max(addedCount, removedCount) / Math.max(nextLines.length, prevLines.length) <= 0.55)
+    ) {
+      return { yaml: hunkDelta, isDiff: true, unchanged: false };
+    }
+    return { yaml: fullCompacted, isDiff: false, unchanged: false };
+  }
+
+  // Fallback for huge trees / large edit distances: O(N) prefix/suffix + multiset diff
   let prefix = 0;
   const minLen = Math.min(prevLines.length, nextLines.length);
   while (prefix < minLen && prevLines[prefix] === nextLines[prefix]) {
@@ -210,8 +380,6 @@ export function diffSnapshotYaml(
   const prevMidStart = prefix;
   const prevMidEnd = prevLines.length - suffix;
 
-  // Build frequency multiset of previous middle lines so unchanged lines inside the middle
-  // (e.g. when a sibling item is inserted or removed) aren't all re-emitted.
   const prevCounts = new Map<string, number>();
   for (let i = prevMidStart; i < prevMidEnd; i += 1) {
     const line = prevLines[i]!;
@@ -231,7 +399,6 @@ export function diffSnapshotYaml(
     }
   }
 
-  // Count lines removed from prevMid that had no match in nextMid
   let removedCount = 0;
   const removedSamples: string[] = [];
   for (const [line, count] of prevCounts.entries()) {
@@ -241,7 +408,6 @@ export function diffSnapshotYaml(
     }
   }
 
-  // If no added/modified lines remain in nextLines, report removals concisely
   if (changedCount === 0) {
     const summary =
       removedCount > 0
@@ -253,13 +419,11 @@ export function diffSnapshotYaml(
     return { yaml: summary, isDiff: true, unchanged: removedCount === 0 };
   }
 
-  // If the majority of the page changed (e.g. tab switch / major re-render), send a clean compacted full snapshot
   if (nextLines.length > 0 && changedCount / nextLines.length > 0.55) {
     const compacted = compactSnapshotYaml(nextYaml, fullMaxChars);
     return { yaml: compacted.yaml, isDiff: false, unchanged: false };
   }
 
-  // Include ancestor header lines for every changed line so indentation & container context stay intact
   const include = new Uint8Array(nextLines.length);
   const ancestorStack: Array<{ idx: number; indent: number }> = [];
   for (let i = 0; i < nextLines.length; i += 1) {
@@ -295,9 +459,9 @@ export function diffSnapshotYaml(
   }
 
   const diffText = out.join("\n");
-  // If diff wasn't actually meaningfully smaller than a compacted full snapshot, prefer the full snapshot
-  if (diffText.length >= nextYaml.length * 0.85 && nextYaml.length <= fullMaxChars) {
-    return { yaml: nextYaml, isDiff: false, unchanged: false };
+  const fullCompacted = compactSnapshotYaml(nextYaml, fullMaxChars).yaml;
+  if (diffText.length * 10 >= fullCompacted.length * 7) {
+    return { yaml: fullCompacted, isDiff: false, unchanged: false };
   }
   const bounded = compactSnapshotYaml(diffText, maxDiffChars);
   return { yaml: bounded.yaml, isDiff: true, unchanged: false };

@@ -32,7 +32,7 @@ export type CommandParamCliBinding = z.infer<typeof CommandParamCliBindingSchema
 
 export const CommandParamSpecSchema = z.object({
   name: z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]*$/),
-  type: z.enum(["string", "number", "boolean", "string[]", "form_fields"]),
+  type: z.enum(["string", "number", "boolean", "string[]", "form_fields", "batch_steps"]),
   description: z.string().min(1).max(1000),
   required: z.boolean().optional(),
   default: z.union([z.string(), z.number(), z.boolean()]).optional(),

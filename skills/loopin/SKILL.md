@@ -106,11 +106,12 @@ Add `--tab <shareId>` to act on a tab other than the selected one, and `--json` 
 | --- | --- |
 | List browsers, tabs, or saved access | `loopin browsers`, `loopin tabs`, `loopin inventory` |
 | Open, select or close a tab | `loopin open <url>`, `loopin select <shareId>`, `loopin close <shareId>` |
-| Read the page | `loopin snapshot`, trimmed with `--interactive` or `--include <pattern>` |
+| Read the page | `loopin snapshot`, trimmed with `-i`/`--interactive`, `-c`/`--compact`, `-s`/`--selector <css>`, `-d`/`--depth <n>`, `--delta`, `--full`, or `--include <pattern>` |
 | Go somewhere | `loopin navigate <url>`, `loopin back`, `loopin forward` |
 | Click or hover | `loopin click <ref> --element "..."` (`--double`; `--selector <css>` if the element has no ref), `loopin hover <ref>` |
 | Replace a field's text | `loopin type <ref> "text" --element "..."` (`--submit` presses Enter; `--slowly` appends key by key) |
 | Fill several fields at once | `loopin fill-form '[{"ref":"e3","type":"textbox","value":"Ada"},{"ref":"e5","type":"checkbox","value":true}]'` (also `radio`, `combobox`, `slider`) |
+| Run multiple actions in one round-trip | `loopin batch '[["type","e3","Ada"],["select","e4","Admin"],["click","e9"]]'` (or `loopin batch -` from stdin) |
 | Choose from a dropdown | `loopin select-option <ref> <value> --element "..."` |
 | Press a key, or drag | `loopin press Enter`, `loopin drag <startRef> <endRef>` |
 | Wait | `loopin wait --access [--time <sec>]`, `--text "Saved"`, `--text-gone "Loading"`, `--time <seconds>` |
@@ -119,6 +120,8 @@ Add `--tab <shareId>` to act on a tab other than the selected one, and `--json` 
 | See how it looks | `loopin screenshot --out page.jpg` (`--ref <ref>` for one element) |
 | Run JavaScript | `loopin eval` (see [Evaluate JavaScript](#evaluate-javascript)) |
 
+- **Modals and duplicate buttons.** When a modal dialog (`aria-modal="true"`) is open, snapshots automatically scope to the modal (pass `--full` for the background page). Unnamed icon controls and duplicate-named buttons (like repeated `Edit` buttons in a table) carry `[hint="in:..."]` row/card context.
+- **Run JavaScript.** `loopin eval -` reads the function from stdin (use a quoted heredoc to avoid shell escaping issues).
 - **Pages still loading.** After a navigation, loopin waits up to 5 seconds for the page to load and stop changing. It cannot see requests that are still running. If something you expect is missing, `loopin wait --text "..."` before you conclude that it is not there.
 - **When you know what to expect**, add `--text "..."` to `navigate`, `back`, `forward` or `click`, for example `loopin click e7 --element "Save" --text "Changes saved"`. It answers as soon as the resulting page shows that text, which saves a separate `loopin wait`. `--text-gone "Loading"` waits for a text to go away. After 8 seconds, or `--time <seconds>` (at most 15), you get the page as it is, with a note. Text that was already there before a click matches at once, so name one that only the result has.
 - **Screenshots.** Prefer a snapshot, which never interrupts the user. Chrome can capture only the tab the user is looking at, so a background tab is refused unless you add `--foreground`, which briefly switches them to it and back.

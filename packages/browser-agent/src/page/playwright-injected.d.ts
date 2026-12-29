@@ -15,6 +15,9 @@ declare module "virtual:playwright-injected-script" {
       ariaSnapshot: string;
       refs: Map<Element, string>;
     };
+    _lastAriaSnapshotForQuery?: {
+      refs: Map<Element, string>;
+    };
   }
 
   export const InjectedScript: new (

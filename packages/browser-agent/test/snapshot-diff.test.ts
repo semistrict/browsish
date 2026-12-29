@@ -60,7 +60,9 @@ describe("diffSnapshotYaml", () => {
     const res = diffSnapshotYaml(prev, next);
     expect(res.isDiff).toBe(true);
     expect(res.unchanged).toBe(false);
-    expect(res.yaml).toContain('checkbox "Agree" [checked] [ref=e1]');
+    expect(res.yaml).toContain("@@ line ");
+    expect(res.yaml).toContain('-   - checkbox "Agree" [ref=e1]');
+    expect(res.yaml).toContain('+   - checkbox "Agree" [checked] [ref=e1]');
     expect(res.yaml).toContain('dialog "Confirm"');
     expect(res.yaml).toContain('button "Complete Order" [ref=e200]');
     expect(res.yaml).not.toContain("Card 15");

@@ -9,7 +9,7 @@
  */
 import type { TabGrant } from "@loopin/protocol";
 import type { FrameSnapshotData } from "../page/runtime-api";
-import { filterPlaywrightSnapshot, type SnapshotFilterOptions } from "../page/snapshot-filter";
+import { filterPlaywrightSnapshot, pruneSnapshotNoise, type SnapshotFilterOptions } from "../page/snapshot-filter";
 
 export interface ParsedFrameRef {
   /** `0` for top-frame refs (`e12`); positive frame sequence for subframe refs (`f2e12` -> `2`). */
@@ -116,6 +116,8 @@ export interface StitchedSnapshotResult {
   title: string;
   yaml: string;
   note?: string;
+  /** Label of the active modal dialog when the top frame auto-scoped to a modal. */
+  scopedModal?: string;
   /** Unique `http(s)` origins of cross-origin iframes that could not be scripted. */
   blockedOrigins: string[];
   /** For each stitched subframe `frameId`, the ancestor chain from immediate parent up to top frame. */
@@ -255,19 +257,26 @@ export function stitchFrameSnapshots(
     return output;
   };
 
-  const stitched = renderFrame(top, []).join("\n");
+  const stitched = pruneSnapshotNoise(renderFrame(top, []).join("\n"));
   const filtered = filterPlaywrightSnapshot(stitched, {
     onlyInteractive: options.onlyInteractive,
     includePatterns: options.includePatterns,
+    compact: options.compact,
+    depth: options.depth,
   });
   const blockedOrigins = [...blockedOriginSet];
-  const note = buildBlockedIframesNote(blockedOrigins, options.grant);
+  const modalNote = top.data.scopedModal
+    ? `Scoped to modal dialog ${JSON.stringify(top.data.scopedModal)} (pass --full to include the background page).`
+    : undefined;
+  const iframeNote = buildBlockedIframesNote(blockedOrigins, options.grant);
+  const note = [modalNote, iframeNote].filter(Boolean).join("\n") || undefined;
 
   return {
     url: top.data.url,
     title: top.data.title,
     yaml: filtered || "- document: (empty)",
     ...(note ? { note } : {}),
+    ...(top.data.scopedModal ? { scopedModal: top.data.scopedModal } : {}),
     blockedOrigins,
     ancestorsByFrameId,
   };

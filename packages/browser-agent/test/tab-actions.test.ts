@@ -611,3 +611,101 @@ describe("reporting the page a navigation leads to", () => {
     expectGrantRevoked(await executor.execute(TAB, { type: "browser_navigate", url: APP }));
   });
 });
+
+describe("browser_batch and snapshot --delta", () => {
+  it("runs multiple actions in one round-trip and returns a single post-action delta", async () => {
+    const { browser, executor } = setup("activeTab");
+    let count = 0;
+    browser.runtime.snapshot = (tab) => ({
+      ok: true,
+      result: {
+        type: "snapshot",
+        url: tab.url,
+        title: tab.title,
+        yaml: [
+          '- heading "Settings"',
+          '- textbox "Name" [ref=e1]',
+          `- button "Save (${count})" [ref=e2]`,
+          ...Array.from({ length: 20 }, (_, i) => `- paragraph: Static section ${i}`),
+        ].join("\n"),
+      },
+    });
+    browser.runtime.click = () => {
+      count += 1;
+      return { ok: true };
+    };
+
+    const initial = await executor.execute(TAB, { type: "browser_snapshot" });
+    expect(initial.ok).toBe(true);
+
+    const batched = await executor.execute(TAB, {
+      type: "browser_batch",
+      steps: [
+        { action: "type", ref: "e1", text: "Ada" },
+        { action: "click", ref: "e2", element: "Save" },
+      ],
+    });
+    expect(batched.ok).toBe(true);
+    if (batched.ok && batched.result.type === "snapshot") {
+      expect(batched.result.yaml).toContain('button "Save (1)" [ref=e2]');
+      expect(batched.result.yaml).not.toContain("Static section 10");
+    }
+    expect(browser.callsTo("type")).toHaveLength(1);
+    expect(browser.callsTo("click")).toHaveLength(1);
+    // One initial snapshot + one final post-batch snapshot
+    expect(browser.callsTo("snapshot")).toHaveLength(2);
+  });
+
+  it("stops on the first failing batch step when bail is enabled (default)", async () => {
+    const { browser, executor } = setup("activeTab");
+    browser.runtime.type = () => ({
+      ok: false,
+      error: { code: "ELEMENT_NOT_FOUND", message: 'Ref "e99" not found.' },
+    });
+    const res = await executor.execute(TAB, {
+      type: "browser_batch",
+      steps: [
+        { action: "type", ref: "e99", text: "Ada" },
+        { action: "click", ref: "e2" },
+      ],
+    });
+    expect(res).toMatchObject({
+      ok: false,
+      error: { code: "ELEMENT_NOT_FOUND", message: expect.stringContaining("Step 1 (type) failed") },
+    });
+    expect(browser.callsTo("click")).toHaveLength(0);
+  });
+
+  it("supports snapshot --delta to return unchanged or multi-hunk diffs against the previous baseline", async () => {
+    const { browser, executor } = setup("activeTab");
+    let status = "Idle";
+    browser.runtime.snapshot = (tab) => ({
+      ok: true,
+      result: {
+        type: "snapshot",
+        url: tab.url,
+        title: tab.title,
+        yaml: [
+          `- status: ${status}`,
+          ...Array.from({ length: 20 }, (_, i) => `- paragraph: Item ${i}`),
+        ].join("\n"),
+      },
+    });
+
+    await executor.execute(TAB, { type: "browser_snapshot" });
+    const unchanged = await executor.execute(TAB, { type: "browser_snapshot", delta: true });
+    expect(unchanged.ok).toBe(true);
+    if (unchanged.ok && unchanged.result.type === "snapshot") {
+      expect(unchanged.result.yaml).toContain("no page changes");
+    }
+
+    status = "Saved";
+    const changed = await executor.execute(TAB, { type: "browser_snapshot", delta: true });
+    expect(changed.ok).toBe(true);
+    if (changed.ok && changed.result.type === "snapshot") {
+      expect(changed.result.yaml).toContain("- - status: Idle");
+      expect(changed.result.yaml).toContain("+ - status: Saved");
+      expect(changed.result.yaml).not.toContain("Item 10");
+    }
+  });
+});

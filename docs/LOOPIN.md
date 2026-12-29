@@ -239,7 +239,8 @@ pnpm run deploy:backend                          # the Worker alone
 
 ## Playwright-MCP-Compatible Tools
 
-- `browser_snapshot` — YAML accessibility tree snapshot with `[ref=eN]` element refs (`onlyInteractive`, `includePatterns`). Its header, and each tab in `browser_tabs`, says whether access is saved for the site, temporary (this tab, until it leaves the site) or covers every site. The browser decides this from its saved grants each time (`packages/browser-agent/src/tabs/tab-grants.ts`); agents before 0.15.0 do not report it.
+- `browser_snapshot` — YAML accessibility tree snapshot with `[ref=eN]` element refs (`onlyInteractive`, `compact`, `selector`, `depth`, `delta`, `full`, `includePatterns`). Visible modal dialogs (`aria-modal="true"` or `dialog:modal`) auto-scope snapshots unless `full` or `selector` is set, and unnamed or duplicate-named controls carry `[hint="..."]` DOM/row context. Its header, and each tab in `browser_tabs`, says whether access is saved for the site, temporary (this tab, until it leaves the site) or covers every site. The browser decides this from its saved grants each time (`packages/browser-agent/src/tabs/tab-grants.ts`); agents before 0.15.0 do not report it.
+- `browser_batch` — Run an ordered sequence of tab actions (`click`, `type`, `select`, `fill_form`, `press`, `hover`, `wait`, `navigate`) in one round-trip (`loopin batch <json-steps | ->`), returning a single post-action snapshot diff.
 - `browser_click` — Click or double-click an element by `ref`
 - `browser_hover` — Hover over an element by `ref`
 - `browser_drag` — Drag and drop between `startRef` and `endRef`

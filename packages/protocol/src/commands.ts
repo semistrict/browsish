@@ -54,6 +54,30 @@ export const BrowserSnapshotCommandSchema = z.object({
     .array(z.string())
     .optional()
     .describe('Only include lines matching these patterns (e.g., ["button", "link", "textbox"])'),
+  compact: z
+    .boolean()
+    .optional()
+    .describe("Remove empty structural wrapper nodes (generic, group, rowgroup) to reduce tokens"),
+  selector: z
+    .string()
+    .min(1)
+    .optional()
+    .describe("Scope snapshot to elements matching this CSS selector (covers all matches)"),
+  depth: z
+    .number()
+    .int()
+    .min(0)
+    .max(50)
+    .optional()
+    .describe("Maximum accessibility tree depth to include"),
+  delta: z
+    .boolean()
+    .optional()
+    .describe("Return only a compact diff against the tab's previous snapshot"),
+  full: z
+    .boolean()
+    .optional()
+    .describe("Include the full page even when a modal dialog (aria-modal=true) is open"),
 });
 
 export const BrowserClickCommandSchema = z
@@ -294,6 +318,73 @@ export const BrowserStopTabCommandSchema = z.object({
   type: z.literal("browser_stop_tab"),
 });
 
+export const BatchStepSchema = z.discriminatedUnion("action", [
+  z
+    .object({
+      action: z.literal("click"),
+      ref: z.string().min(1).optional(),
+      selector: z.string().min(1).optional(),
+      element: z.string().min(1).optional(),
+      doubleClick: z.boolean().optional(),
+    })
+    .refine((v) => Boolean(v.ref || v.selector), { message: "click step requires ref or selector" }),
+  z.object({
+    action: z.literal("hover"),
+    ref: z.string().min(1),
+    element: z.string().min(1).optional(),
+  }),
+  z.object({
+    action: z.literal("type"),
+    ref: z.string().min(1),
+    text: z.string(),
+    element: z.string().min(1).optional(),
+    submit: z.boolean().optional(),
+    slowly: z.boolean().optional(),
+  }),
+  z.object({
+    action: z.literal("select"),
+    ref: z.string().min(1),
+    values: z.array(z.string()).min(1),
+    element: z.string().min(1).optional(),
+  }),
+  z.object({
+    action: z.literal("fill_form"),
+    fields: z.array(FormFieldSchema).min(1).max(50),
+  }),
+  z.object({
+    action: z.literal("press"),
+    key: z.string().min(1),
+  }),
+  z
+    .object({
+      action: z.literal("wait"),
+      time: z.number().min(0).max(15).optional(),
+      text: z.string().min(1).optional(),
+      textGone: z.string().min(1).optional(),
+    })
+    .refine((v) => v.time !== undefined || Boolean(v.text) || Boolean(v.textGone), {
+      message: "wait step requires time, text, or textGone",
+    }),
+  z.object({
+    action: z.literal("navigate"),
+    url: destinationField,
+  }),
+]);
+export type BatchStep = z.infer<typeof BatchStepSchema>;
+
+export const BrowserBatchCommandSchema = z.object({
+  type: z.literal("browser_batch"),
+  steps: z
+    .array(BatchStepSchema)
+    .min(1)
+    .max(30)
+    .describe("Ordered list of actions to run in one round-trip, returning a single post-action snapshot/diff"),
+  bail: z
+    .boolean()
+    .optional()
+    .describe("Stop on the first failing step (default: true)"),
+});
+
 export const TabCommandSchema = z.discriminatedUnion("type", [
   BrowserSnapshotCommandSchema,
   BrowserClickCommandSchema,
@@ -303,6 +394,7 @@ export const TabCommandSchema = z.discriminatedUnion("type", [
   BrowserTypeCommandSchema,
   BrowserFillFormCommandSchema,
   BrowserPressKeyCommandSchema,
+  BrowserBatchCommandSchema,
   BrowserNavigateCommandSchema,
   BrowserNavigateBackCommandSchema,
   BrowserNavigateForwardCommandSchema,

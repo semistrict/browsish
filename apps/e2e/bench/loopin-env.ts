@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { chromium, type BrowserContext, type Worker } from "playwright-core";
 import { build } from "vite";
-import { BOUNCER_ORIGIN, REPO_ROOT, buildExtension, startBackend, startFakeBouncer } from "../support/stack";
+import { BOUNCER_ORIGIN, REPO_ROOT, buildExtension, startBackend, startFakeBouncer } from "../support/stack.ts";
 
 const execFileAsync = promisify(execFile);
 

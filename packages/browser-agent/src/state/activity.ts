@@ -99,6 +99,11 @@ export function classifyCommand(command: PageCommand): { kind: ActivityKind; lab
         kind: "mutation",
         label: `Filling ${command.fields.length} field${command.fields.length === 1 ? "" : "s"}`,
       };
+    case "browser_batch":
+      return {
+        kind: "mutation",
+        label: `Running ${command.steps.length} step${command.steps.length === 1 ? "" : "s"}`,
+      };
     case "browser_select_option":
       return { kind: "mutation", label: `Selecting in "${truncateLabel(command.element, 20)}"` };
     case "browser_drag":

@@ -242,7 +242,40 @@ export const BROWSER_MANIFEST_ENTRIES: readonly CommandManifestEntry[] = [
         name: "onlyInteractive",
         type: "boolean",
         description: "Only include interactive elements like buttons, links, inputs (default: false)",
-        cli: { flag: "interactive" },
+        cli: { flag: "interactive", short: "i" },
+      },
+      {
+        name: "compact",
+        type: "boolean",
+        description: "Remove empty structural wrapper nodes (generic, group, rowgroup) to reduce tokens",
+        cli: { flag: "compact", short: "c" },
+      },
+      {
+        name: "selector",
+        type: "string",
+        description: "Scope snapshot to elements matching this CSS selector (covers all matches)",
+        minLength: 1,
+        cli: { flag: "selector", short: "s", placeholder: "<css>" },
+      },
+      {
+        name: "depth",
+        type: "number",
+        description: "Limit accessibility tree depth",
+        min: 0,
+        max: 50,
+        cli: { flag: "depth", short: "d", placeholder: "<n>" },
+      },
+      {
+        name: "delta",
+        type: "boolean",
+        description: "Return only changes since the tab's last snapshot",
+        cli: { flag: "delta" },
+      },
+      {
+        name: "full",
+        type: "boolean",
+        description: "Include the full page even when a modal dialog (aria-modal=true) is open",
+        cli: { flag: "full" },
       },
       {
         name: "includePatterns",
@@ -394,6 +427,32 @@ export const BROWSER_MANIFEST_ENTRIES: readonly CommandManifestEntry[] = [
       },
     ],
     execution: { kind: "tab_rpc", commandType: "browser_fill_form" },
+  },
+  {
+    id: "browser_batch",
+    cli: "batch",
+    category: "browser",
+    title: "Run multiple actions in one round-trip",
+    description:
+      'Execute an ordered list of actions (click, type, select, fill_form, press, hover, wait, navigate) in one browser round-trip and return a single post-action snapshot diff. Accepts JSON objects (`[{"action":"type","ref":"e3","text":"hi"},{"action":"click","ref":"e5"}]`) or shorthand arrays (`[["type","e3","hi"],["click","e5"]]`), or `-` to read JSON from stdin.',
+    readOnly: false,
+    destructive: true,
+    params: [
+      {
+        name: "steps",
+        type: "batch_steps",
+        description: "Ordered array of action steps to execute sequentially in one round-trip",
+        required: true,
+        cli: { positional: 0, variadic: "join", placeholder: "<json-steps>", allowStdin: true },
+      },
+      {
+        name: "bail",
+        type: "boolean",
+        description: "Stop on the first failing step (default: true)",
+        cli: { flag: "bail" },
+      },
+    ],
+    execution: { kind: "tab_rpc", commandType: "browser_batch" },
   },
   {
     id: "browser_press_key",
@@ -572,7 +631,7 @@ export const BROWSER_MANIFEST_ENTRIES: readonly CommandManifestEntry[] = [
         description: "() => { /* code */ } or (element) => { /* code */ } when ref is provided",
         required: true,
         minLength: 1,
-        cli: { positional: 0, variadic: "join", placeholder: "<js-fn>" },
+        cli: { positional: 0, variadic: "join", placeholder: "<js-fn>", allowStdin: true },
       },
       {
         name: "description",
@@ -711,11 +770,12 @@ export const BUILTIN_MANIFEST: CommandManifest = {
 
 /** Commands that answer with a result type which CLIs released before them cannot read. */
 const NEEDS_BUILTIN_SUPPORT: ReadonlySet<string> = new Set([
+  "browser_batch",
   "browser_close_tab",
-  "browser_unshare_tab",
   "browser_revoke_site",
-  "browser_stop_tab",
   "browser_stop_site",
+  "browser_stop_tab",
+  "browser_unshare_tab",
 ]);
 
 /**

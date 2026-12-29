@@ -1,12 +1,13 @@
 import {
   pageTextWait,
   TEXT_WAIT_DEFAULT_SEC,
+  type BatchStep,
   type CommandError,
   type PageCommand,
   type TabCommandResult,
   type TextWait,
 } from "@loopin/protocol";
-import type { ElementCapture } from "../page/runtime-api";
+import type { ElementCapture, PageSnapshotOptions } from "../page/runtime-api";
 import type { BrowserPlatform, ScreenshotFormat } from "../platform";
 import { createSerialQueue, type SerialQueue } from "../serial-queue";
 import { classifyCommand, type ActivityKind } from "../state/activity";
@@ -97,7 +98,33 @@ const backgroundCaptureRefused: TabActionOutcome = {
 interface SnapshotView {
   onlyInteractive?: boolean;
   includePatterns?: string[] | null;
+  compact?: boolean;
+  selector?: string;
+  depth?: number;
+  full?: boolean;
   showIndicator?: boolean;
+}
+
+function snapshotBaselineKey(tabId: number, view?: SnapshotView): string {
+  if (
+    !view ||
+    (!view.onlyInteractive &&
+      !view.compact &&
+      !view.selector &&
+      view.depth === undefined &&
+      !view.full &&
+      !(view.includePatterns && view.includePatterns.length > 0))
+  ) {
+    return `${tabId}:default`;
+  }
+  return `${tabId}:${JSON.stringify([
+    Boolean(view.onlyInteractive),
+    Boolean(view.compact),
+    view.selector ?? "",
+    view.depth ?? null,
+    Boolean(view.full),
+    view.includePatterns ?? [],
+  ])}`;
 }
 
 const STILL_CHANGING_NOTE =
@@ -117,7 +144,7 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 /** What the executor remembers between commands. */
 interface ExecutorState {
   frameTables: Map<number, TabFrameTable>;
-  lastSnapshotByTab: Map<number, { url: string; fullYaml: string }>;
+  lastSnapshotByTab: Map<string, { url: string; fullYaml: string; scopedModal?: string }>;
   /**
    * One tab is on the capture stage at a time, so each capture hands the window back to the tab the
    * user was on and not to another agent's.
@@ -151,7 +178,10 @@ export function createTabCommandExecutor(
     },
     forgetTab(tabId) {
       state.frameTables.delete(tabId);
-      state.lastSnapshotByTab.delete(tabId);
+      const prefix = `${tabId}:`;
+      for (const key of [...state.lastSnapshotByTab.keys()]) {
+        if (key.startsWith(prefix)) state.lastSnapshotByTab.delete(key);
+      }
     },
     forgetSnapshots() {
       state.lastSnapshotByTab.clear();
@@ -272,11 +302,31 @@ function createCommandRun(
   /** Reads the page as it is right now, in every frame loopin can reach. */
   const readPage = async (
     tabId: number,
-    { onlyInteractive = false, includePatterns = null, showIndicator = false }: SnapshotView,
+    view: SnapshotView,
   ): Promise<PageCapture> => {
+    const {
+      onlyInteractive = false,
+      includePatterns = null,
+      compact = false,
+      selector,
+      depth,
+      full = false,
+      showIndicator = false,
+    } = view;
+    const pageOpts: PageSnapshotOptions | null =
+      selector || full || compact || depth !== undefined
+        ? {
+            ...(selector ? { selector } : {}),
+            ...(full ? { full: true } : {}),
+            ...(compact ? { compact: true } : {}),
+            ...(depth !== undefined ? { depth } : {}),
+          }
+        : null;
     const grantOf = await readTabGrants(platform);
     if (!runtime.supportsMultiFrame) {
-      const single = await runtime.call(tabId, "snapshot", [onlyInteractive, includePatterns, showIndicator]);
+      const single = pageOpts
+        ? await runtime.call(tabId, "snapshot", [onlyInteractive, includePatterns, showIndicator, pageOpts])
+        : await runtime.call(tabId, "snapshot", [onlyInteractive, includePatterns, showIndicator]);
       if (!single.ok) return single;
       if (single.result.type !== "snapshot") throw new Error("The page runtime returned no snapshot.");
       return { ok: true, page: { ...single.result, grant: grantOf(single.result.url) } };
@@ -294,7 +344,9 @@ function createCommandRun(
       }
     }
 
-    const topRes = await runtime.callInFrame(tabId, 0, "snapshotFrame", [0, showIndicator]);
+    const topRes = pageOpts
+      ? await runtime.callInFrame(tabId, 0, "snapshotFrame", [0, showIndicator, pageOpts])
+      : await runtime.callInFrame(tabId, 0, "snapshotFrame", [0, showIndicator]);
     if (!topRes.ok) return topRes;
 
     const captured: CapturedFrameSnapshot[] = [{ frameId: 0, frameSeq: 0, data: topRes.frame }];
@@ -322,6 +374,8 @@ function createCommandRun(
     const stitched = stitchFrameSnapshots(captured, {
       onlyInteractive,
       includePatterns: includePatterns ?? undefined,
+      compact,
+      depth,
       grant,
     });
     table.ancestorsByFrameId = stitched.ancestorsByFrameId;
@@ -344,20 +398,25 @@ function createCommandRun(
   /** Turns a captured page into the command's result: what changed since the last one, or all of it. */
   const reportPage = (
     tabId: number,
-    { url, title, yaml: rawYaml, grant, note }: CapturedPage,
+    { url, title, yaml: rawYaml, grant, note, scopedModal }: CapturedPage & { scopedModal?: string },
     {
       mode = "full",
       filtered = false,
+      view,
       textMatched,
-    }: { mode?: "full" | "diff"; filtered?: boolean; textMatched?: boolean } = {},
+    }: { mode?: "full" | "diff"; filtered?: boolean; view?: SnapshotView; textMatched?: boolean } = {},
   ): TabActionOutcome => {
     share.throwIfAborted();
-    const previous = lastSnapshotByTab.get(tabId);
-    if (!filtered) lastSnapshotByTab.set(tabId, { url, fullYaml: rawYaml });
+    const key = snapshotBaselineKey(tabId, view);
+    const previous = lastSnapshotByTab.get(key);
+    lastSnapshotByTab.set(key, { url, fullYaml: rawYaml, scopedModal });
+    // Opening or closing a modal dialog swaps the snapshot scope completely, so send the clean scoped tree.
+    const scopeChanged = previous?.scopedModal !== scopedModal;
+    const maxChars = filtered ? FILTERED_SNAPSHOT_MAX_CHARS : DEFAULT_SNAPSHOT_MAX_CHARS;
     const { yaml } =
-      mode === "diff" && !filtered && previous?.url === url
-        ? diffSnapshotYaml(previous.fullYaml, rawYaml)
-        : compactSnapshotYaml(rawYaml, filtered ? FILTERED_SNAPSHOT_MAX_CHARS : DEFAULT_SNAPSHOT_MAX_CHARS);
+      mode === "diff" && !scopeChanged && previous?.url === url
+        ? diffSnapshotYaml(previous.fullYaml, rawYaml, undefined, maxChars)
+        : compactSnapshotYaml(rawYaml, maxChars);
     return {
       ok: true,
       result: {
@@ -717,15 +776,131 @@ function createCommandRun(
     };
   };
 
+  const executeBatchStep = async (
+    tabId: number,
+    step: BatchStep,
+    watcher: TabLoadWatcher,
+  ): Promise<TabActionOutcome | { ok: true }> => {
+    switch (step.action) {
+      case "click": {
+        let targetFrameId = 0;
+        if (step.ref) {
+          const resolved = resolveFrameForRef(tabId, step.ref);
+          if (!resolved.ok) return resolved;
+          targetFrameId = resolved.frameId;
+        }
+        const stepLabel = step.element ? `Clicking "${step.element}"` : "Clicking";
+        recordActiveFrame(tabId, targetFrameId);
+        await notifyTopFrameIfSubframe(tabId, targetFrameId, "mutation", stepLabel);
+        return runtime.callInFrame(tabId, targetFrameId, "click", [
+          step.ref ?? null,
+          step.doubleClick ?? false,
+          stepLabel,
+          step.selector ?? null,
+        ]);
+      }
+      case "hover": {
+        const resolved = resolveFrameForRef(tabId, step.ref);
+        if (!resolved.ok) return resolved;
+        const stepLabel = step.element ? `Hovering "${step.element}"` : "Hovering";
+        recordActiveFrame(tabId, resolved.frameId);
+        await notifyTopFrameIfSubframe(tabId, resolved.frameId, "query", stepLabel);
+        return runtime.callInFrame(tabId, resolved.frameId, "hover", [step.ref, stepLabel]);
+      }
+      case "type": {
+        const resolved = resolveFrameForRef(tabId, step.ref);
+        if (!resolved.ok) return resolved;
+        const stepLabel = step.element ? `Typing in "${step.element}"` : "Typing";
+        recordActiveFrame(tabId, resolved.frameId);
+        await notifyTopFrameIfSubframe(tabId, resolved.frameId, "mutation", stepLabel);
+        return runtime.callInFrame(tabId, resolved.frameId, "type", [
+          step.ref,
+          step.text,
+          step.submit ?? false,
+          step.slowly ?? false,
+          stepLabel,
+        ]);
+      }
+      case "select": {
+        const resolved = resolveFrameForRef(tabId, step.ref);
+        if (!resolved.ok) return resolved;
+        const stepLabel = step.element ? `Selecting in "${step.element}"` : "Selecting";
+        recordActiveFrame(tabId, resolved.frameId);
+        await notifyTopFrameIfSubframe(tabId, resolved.frameId, "mutation", stepLabel);
+        return runtime.callInFrame(tabId, resolved.frameId, "selectOption", [step.ref, step.values, stepLabel]);
+      }
+      case "fill_form": {
+        const groups: Array<{ frameId: number; fields: typeof step.fields }> = [];
+        for (const field of step.fields) {
+          const resolved = resolveFrameForRef(tabId, field.ref);
+          if (!resolved.ok) return resolved;
+          const prevGroup = groups[groups.length - 1];
+          if (prevGroup && prevGroup.frameId === resolved.frameId) prevGroup.fields.push(field);
+          else groups.push({ frameId: resolved.frameId, fields: [field] });
+        }
+        const stepLabel = `Filling ${step.fields.length} field${step.fields.length === 1 ? "" : "s"}`;
+        for (const group of groups) {
+          recordActiveFrame(tabId, group.frameId);
+          await notifyTopFrameIfSubframe(tabId, group.frameId, "mutation", stepLabel);
+          const res = await runtime.callInFrame(tabId, group.frameId, "fillForm", [group.fields, stepLabel]);
+          if (!res.ok) return res;
+        }
+        return { ok: true };
+      }
+      case "press": {
+        let targetFrameId = 0;
+        if (runtime.supportsMultiFrame) {
+          const focusResults = await runtime.callAllFramesIfPresent(tabId, "hasFocus", []);
+          const focusedSubframe = focusResults.find((r) => r.frameId !== 0 && r.result === true);
+          if (focusedSubframe) targetFrameId = focusedSubframe.frameId;
+          else {
+            const last = frameTables.get(tabId)?.lastActiveFrameId ?? 0;
+            if (last !== 0 && frameTables.get(tabId)?.frameIdToSeq.has(last)) targetFrameId = last;
+          }
+        }
+        await notifyTopFrameIfSubframe(tabId, targetFrameId, "mutation", `Pressing ${step.key}`);
+        return runtime.callInFrame(tabId, targetFrameId, "pressKey", [step.key]);
+      }
+      case "wait":
+        return runtime.supportsMultiFrame
+          ? waitForMultiFrame(tabId, { time: step.time, text: step.text, textGone: step.textGone })
+          : runtime.call(tabId, "waitFor", [step.time ?? null, step.text ?? null, step.textGone ?? null]);
+      case "navigate":
+        share.throwIfAborted();
+        await platform.tabs.navigate(tabId, step.url);
+        await watcher.waitForNavigation();
+        return { ok: true };
+    }
+  };
+
   const run = async (tabId: number, command: PageCommand, validateShare?: () => CommandError | undefined): Promise<TabActionOutcome> => {
     const { kind, label } = classifyCommand(command);
 
     switch (command.type) {
       case "browser_snapshot": {
-        const { onlyInteractive, includePatterns } = command;
-        const capture = await capturePage(tabId, { onlyInteractive, includePatterns, showIndicator: true });
+        const view: SnapshotView = {
+          onlyInteractive: command.onlyInteractive,
+          includePatterns: command.includePatterns,
+          compact: command.compact,
+          selector: command.selector,
+          depth: command.depth,
+          full: command.full,
+          showIndicator: true,
+        };
+        const capture = await capturePage(tabId, view);
         if (!capture.ok) return { ok: false, error: capture.error };
-        return reportPage(tabId, capture.page, { filtered: Boolean(onlyInteractive || includePatterns?.length) });
+        const filtered = Boolean(
+          command.onlyInteractive ||
+            command.compact ||
+            command.selector ||
+            command.depth !== undefined ||
+            command.includePatterns?.length,
+        );
+        return reportPage(tabId, capture.page, {
+          mode: command.delta ? "diff" : "full",
+          filtered,
+          view,
+        });
       }
 
       case "browser_click":
@@ -829,6 +1004,54 @@ function createCommandRun(
           }
           return { ok: true };
         });
+
+      case "browser_batch": {
+        const bail = command.bail !== false;
+        const startedAt = Date.now();
+        const watcher = runtime.loads.watch(tabId);
+        try {
+          const stepErrors: string[] = [];
+          for (let i = 0; i < command.steps.length; i += 1) {
+            share.throwIfAborted();
+            const step = command.steps[i]!;
+            const res = await executeBatchStep(tabId, step, watcher);
+            if (!res.ok) {
+              const msg = `Step ${i + 1} (${step.action}) failed: ${res.error.message}`;
+              if (bail) {
+                return { ok: false, error: { code: res.error.code, message: msg } };
+              }
+              stepErrors.push(msg);
+            }
+          }
+          await sleep(40);
+          await watcher.waitIfLoading();
+          if (!watcher.didNavigate()) {
+            const capture = await capturePage(tabId);
+            const navigating = watcher.didNavigate() || (!capture.ok && capture.documentReplaced);
+            if (!navigating) {
+              if (capture.ok) {
+                const note = [...stepErrors, capture.page.note].filter(Boolean).join("\n") || undefined;
+                return reportPage(tabId, { ...capture.page, note }, { mode: "diff" });
+              }
+              const failed: TabActionOutcome = { ok: false, error: capture.error };
+              return lostAccess(failed) ? crossOriginNavigated(undefined, "Batch navigated") : failed;
+            }
+            await watcher.waitIfLoading();
+          }
+          const outcome = await reportArrival(
+            tabId,
+            { kind, label, startedAt, navigated: () => true },
+            { prefix: "Batch navigated" },
+          );
+          if (outcome.ok && outcome.result.type === "snapshot" && stepErrors.length > 0) {
+            const note = [...stepErrors, outcome.result.note].filter(Boolean).join("\n");
+            return { ok: true, result: { ...outcome.result, note } };
+          }
+          return outcome;
+        } finally {
+          watcher.dispose();
+        }
+      }
 
       case "browser_press_key":
         return pageAction(tabId, kind, label, async () => {
