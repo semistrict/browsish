@@ -323,6 +323,16 @@ export const CWS_RELEASE_HISTORY: readonly CwsReleaseProfile[] = [
     supportsDeviceCertE2ee: true,
     supportsBrowserDone: true,
   },
+  {
+    version: "0.18.0",
+    wsAuthParam: "access_token",
+    sendsBrowserId: true,
+    sendsVersionParam: true,
+    supportsShortShareIds: true,
+    supportsManualE2ee: true,
+    supportsDeviceCertE2ee: true,
+    supportsBrowserDone: true,
+  },
 ] as const;
 
 /**
@@ -359,6 +369,8 @@ export function commandRequirement(command: AgentCommand): CommandRequirement | 
     case "browser_unshare_tab":
     case "browser_revoke_site":
       return { version: "0.15.0", feature: command.type };
+    case "browser_batch":
+      return { version: "0.18.0", feature: "browser_batch" };
     case "browser_done":
       return { version: "0.7.0", feature: "browser_done" };
     case "browser_take_screenshot":

@@ -73,6 +73,9 @@ describe("semver & CWS release history", () => {
     expect(commandRequirement({ type: "browser_done" })).toEqual({ version: "0.7.0", feature: "browser_done" });
     expect(commandRequirement({ type: "browser_unshare_tab" })).toMatchObject({ version: "0.15.0" });
     expect(commandRequirement({ type: "browser_revoke_site", site: "a.test" })).toMatchObject({ version: "0.15.0" });
+    expect(
+      commandRequirement({ type: "browser_batch", steps: [{ action: "press", key: "Enter" }] }),
+    ).toEqual({ version: "0.18.0", feature: "browser_batch" });
     expect(commandRequirement({ type: "browser_navigate", url: "https://a.test/" })).toBeNull();
     expect(commandRequirement({ type: "browser_wait_for", text: "Ready" })).toBeNull();
     expect(commandRequirement({ type: "browser_navigate", url: "https://a.test/", text: "Ready" })).toEqual({
