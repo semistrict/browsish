@@ -58,6 +58,7 @@ import {
   type ViewZoomState,
 } from "./touch";
 import { type Glyphs, TypingAhead, type TypingCounts, type TypingOverlay } from "./typing";
+import { PassthroughVideoState } from "./video_passthrough";
 import { computeMultiplayerSceneFit, computeSceneFit, type SceneFit } from "./viewport";
 
 export type RenderMode = "MainThread" | "OffscreenWorker";
@@ -368,24 +369,7 @@ export class BrowsishRenderer {
   private externalVideoFrames = new Map<bigint, VideoFrame>();
   private externalSurfaceLastSeenFrame = new Map<bigint, { frameNo: number; atMs: number }>();
   private sceneFrameCounter = 0;
-  private videoDecoders = new Map<
-    bigint,
-    {
-      codec: string;
-      width: number;
-      height: number;
-      gotKeyframe: boolean;
-      passthrough: boolean;
-      configSeq: number;
-      wantedPtsUs: number | null;
-      hasPresented: boolean;
-      pausedOffscreen: boolean;
-      pendingFrames: VideoFrame[];
-      encodedQueue: Array<{ isKeyframe: boolean; timestampUs: number; data: Uint8Array }>;
-      pendingPresents: Array<{ ptsUs: number; serverTimeMs: number; arrivalEpochMs: number }>;
-      decoder: VideoDecoder;
-    }
-  >();
+  private videoDecoders = new Map<bigint, PassthroughVideoState<VideoFrame>>();
   private audioSync: AudioSyncClock = {
     active: false,
     hasServerClock: false,
@@ -1400,40 +1384,10 @@ export class BrowsishRenderer {
 
   private presentQueuedFrame(surfaceId: bigint, targetPtsUs: number): boolean {
     const entry = this.videoDecoders.get(surfaceId);
-    if (!entry || entry.pendingFrames.length === 0) return false;
-
-    // Pick the newest frame whose timestamp <= targetPtsUs + 8ms slack.
-    let chosenIdx = -1;
-    for (let i = 0; i < entry.pendingFrames.length; i++) {
-      if (entry.pendingFrames[i].timestamp <= targetPtsUs + 8000) {
-        chosenIdx = i;
-      } else {
-        break;
-      }
-    }
-    // If decode ran ahead (e.g. initial GOP replay) and all queued frames are
-    // slightly newer than targetPtsUs, display the earliest frame instead of
-    // freezing on a timestamp that already rotated out.
-    if (chosenIdx < 0) {
-      const leadUs = entry.pendingFrames[0].timestamp - targetPtsUs;
-      if (leadUs > 0 && leadUs <= 250_000) {
-        chosenIdx = 0;
-      } else {
-        return false;
-      }
-    }
-
-    for (let i = 0; i < chosenIdx; i++) {
-      entry.pendingFrames[i].close();
-    }
-    const chosen = entry.pendingFrames[chosenIdx];
-    entry.pendingFrames.splice(0, chosenIdx + 1);
-    entry.hasPresented = true;
-    // A replay's present can arrive before WebCodecs has decoded even its keyframe.
-    // Keep chasing that target until decode reaches it, even when playback is paused.
-    const reached = chosen.timestamp + 8000 >= targetPtsUs;
-    this.displayDecodedVideoFrame(surfaceId, chosen);
-    return reached;
+    if (!entry) return false;
+    return entry.presentQueuedFrame(targetPtsUs, (frame) => {
+      this.displayDecodedVideoFrame(surfaceId, frame);
+    });
   }
 
   private openVideoDecoder(
@@ -1446,78 +1400,7 @@ export class BrowsishRenderer {
     description?: Uint8Array,
   ) {
     const prev = this.videoDecoders.get(surfaceId);
-    if (prev) {
-      for (const pf of prev.pendingFrames) pf.close();
-      prev.pendingFrames.length = 0;
-      prev.encodedQueue.length = 0;
-      prev.pendingPresents.length = 0;
-      if (prev.decoder.state !== "closed") prev.decoder.close();
-    }
-
-    const entry = {
-      codec: codecStr,
-      width,
-      height,
-      gotKeyframe: false,
-      passthrough,
-      configSeq,
-      wantedPtsUs: null as number | null,
-      hasPresented: false,
-      pausedOffscreen: false,
-      pendingFrames: [] as VideoFrame[],
-      encodedQueue: [] as Array<{ isKeyframe: boolean; timestampUs: number; data: Uint8Array }>,
-      pendingPresents: [] as Array<{ ptsUs: number; serverTimeMs: number; arrivalEpochMs: number }>,
-      decoder: null as unknown as VideoDecoder,
-    };
-
-    const decoder = new VideoDecoder({
-      output: this.host.callback(`video:${surfaceId}:output`, (frame: VideoFrame) => {
-        if (!entry.passthrough) {
-          entry.hasPresented = true;
-          this.displayDecodedVideoFrame(surfaceId, frame);
-          return;
-        }
-        // Insert in ascending PTS order (handles B-frame decode/presentation order).
-        const ts = frame.timestamp;
-        let insertAt = entry.pendingFrames.length;
-        while (insertAt > 0 && entry.pendingFrames[insertAt - 1].timestamp > ts) {
-          insertAt -= 1;
-        }
-        entry.pendingFrames.splice(insertAt, 0, frame);
-        // Keep the open VideoFrame ring small (<= 6 frames) so macOS/Chrome
-        // hardware VideoDecoder surface pools never stall waiting for close().
-        while (entry.pendingFrames.length > 6) {
-          const evicted = entry.pendingFrames.shift();
-          if (!evicted) break;
-          if (entry.wantedPtsUs !== null && evicted.timestamp <= entry.wantedPtsUs + 8000) {
-            entry.hasPresented = true;
-            if (evicted.timestamp + 8000 >= entry.wantedPtsUs) entry.wantedPtsUs = null;
-            this.displayDecodedVideoFrame(surfaceId, evicted);
-          } else {
-            evicted.close();
-          }
-        }
-        if (entry.wantedPtsUs !== null) {
-          if (this.presentQueuedFrame(surfaceId, entry.wantedPtsUs)) {
-            entry.wantedPtsUs = null;
-          }
-        } else if (!entry.hasPresented) {
-          // Immediately paint frame 0 so paused/loading video isn't blank.
-          const first = entry.pendingFrames.shift();
-          if (first) {
-            entry.hasPresented = true;
-            this.displayDecodedVideoFrame(surfaceId, first);
-          }
-        }
-        this.pumpPassthroughDecoder(surfaceId, entry);
-      }),
-      error: this.host.callback(`video:${surfaceId}:error`, () => {
-        entry.gotKeyframe = false;
-        entry.encodedQueue.length = 0;
-        entry.pendingPresents.length = 0;
-        this.onKeyframeRequest?.(surfaceId);
-      }),
-    });
+    if (prev) prev.dispose();
 
     const cfg: VideoDecoderConfig = {
       codec: codecStr,
@@ -1528,8 +1411,35 @@ export class BrowsishRenderer {
     if (description && description.byteLength > 0) {
       cfg.description = description;
     }
+
+    const requestKeyframe = () => this.onKeyframeRequest?.(surfaceId);
+    let entry: PassthroughVideoState<VideoFrame>;
+    const decoder = new VideoDecoder({
+      output: this.host.callback(`video:${surfaceId}:output`, (frame: VideoFrame) => {
+        entry.onDecodedFrame(
+          frame,
+          (f) => this.displayDecodedVideoFrame(surfaceId, f),
+          requestKeyframe,
+        );
+      }),
+      error: this.host.callback(`video:${surfaceId}:error`, () => {
+        entry.gotKeyframe = false;
+        entry.encodedQueue.length = 0;
+        entry.pendingPresents.length = 0;
+        requestKeyframe();
+      }),
+    });
+
     decoder.configure(cfg);
-    entry.decoder = decoder;
+    entry = new PassthroughVideoState<VideoFrame>({
+      codec: codecStr,
+      width,
+      height,
+      passthrough,
+      configSeq,
+      decoderConfig: cfg,
+      decoder,
+    });
     this.videoDecoders.set(surfaceId, entry);
     return entry;
   }
@@ -1555,36 +1465,9 @@ export class BrowsishRenderer {
 
   private pumpPassthroughDecoder(
     surfaceId: bigint,
-    entry: {
-      gotKeyframe: boolean;
-      wantedPtsUs: number | null;
-      pendingFrames: VideoFrame[];
-      encodedQueue: Array<{ isKeyframe: boolean; timestampUs: number; data: Uint8Array }>;
-      decoder: VideoDecoder;
-    },
+    entry: PassthroughVideoState<VideoFrame>,
   ): void {
-    if (entry.decoder.state !== "configured") return;
-    const maxInFlight = entry.wantedPtsUs !== null ? 5 : 4;
-    while (
-      entry.encodedQueue.length > 0 &&
-      entry.pendingFrames.length + entry.decoder.decodeQueueSize < maxInFlight
-    ) {
-      const next = entry.encodedQueue.shift()!;
-      try {
-        entry.decoder.decode(
-          new EncodedVideoChunk({
-            type: next.isKeyframe ? "key" : "delta",
-            timestamp: next.timestampUs,
-            data: next.data,
-          }),
-        );
-      } catch {
-        entry.gotKeyframe = false;
-        entry.encodedQueue.length = 0;
-        this.onKeyframeRequest?.(surfaceId);
-        return;
-      }
-    }
+    entry.pump(() => this.onKeyframeRequest?.(surfaceId));
   }
 
   private presentDueEpochMs(
@@ -1641,15 +1524,18 @@ export class BrowsishRenderer {
     const serverTimeMs = msg.serverTimeUs > 0n ? Number(msg.serverTimeUs) / 1000 : 0;
     const item = { ptsUs: targetPtsUs, serverTimeMs, arrivalEpochMs: nowEpochMs };
     const due = entry.hasPresented ? this.presentDueEpochMs(item, nowEpochMs) : nowEpochMs;
+    if (
+      entry.pendingPresents.length > 0 &&
+      targetPtsUs < entry.pendingPresents[entry.pendingPresents.length - 1].ptsUs - 250_000
+    ) {
+      entry.pendingPresents.length = 0;
+    }
     if (entry.pendingPresents.length === 0 && due <= nowEpochMs + 8) {
       entry.wantedPtsUs = this.presentQueuedFrame(surfaceId, targetPtsUs) ? null : targetPtsUs;
       this.pumpPassthroughDecoder(surfaceId, entry);
       return;
     }
-    entry.pendingPresents.push(item);
-    if (entry.pendingPresents.length > 240) {
-      entry.pendingPresents.shift();
-    }
+    entry.enqueuePresent(item);
     this.pumpPassthroughDecoder(surfaceId, entry);
   }
 
@@ -1780,28 +1666,15 @@ export class BrowsishRenderer {
       }
       if (entry.decoder.state === "configured") {
         if (entry.passthrough) {
-          entry.encodedQueue.push({
-            isKeyframe: msg.isKeyframe,
-            timestampUs: Number(msg.timestampUs),
-            data: msg.data,
-          });
-          if (entry.encodedQueue.length > 600) {
-            let lastKey = -1;
-            for (let i = entry.encodedQueue.length - 1; i >= 0; i--) {
-              if (entry.encodedQueue[i].isKeyframe) {
-                lastKey = i;
-                break;
-              }
-            }
-            if (lastKey > 0) {
-              entry.encodedQueue.splice(0, lastKey);
-            } else {
-              entry.encodedQueue.length = 0;
-              entry.gotKeyframe = false;
-              this.onKeyframeRequest?.(surfaceId);
-              return;
-            }
-          }
+          const ok = entry.enqueuePacket(
+            {
+              isKeyframe: msg.isKeyframe,
+              timestampUs: Number(msg.timestampUs),
+              data: msg.data,
+            },
+            () => this.onKeyframeRequest?.(surfaceId),
+          );
+          if (!ok) return;
           this.pumpPassthroughDecoder(surfaceId, entry);
         } else {
           try {

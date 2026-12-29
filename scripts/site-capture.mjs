@@ -23,7 +23,7 @@ import { cdpConnect, openTab, sleep, startBrowsish, startHeadlessChrome, waitFor
 import { startRelay } from "../tests/slow_net/relay.mjs";
 import { startShaper } from "../tests/slow_net/shaper.mjs";
 import { connectRemotePageCdp, FLOWS, summarizeTelemetry, viewerTelemetryScript } from "../tests/sites/flows.mjs";
-import { startSiteProxy } from "../tests/sites/proxy.mjs";
+import { resolveCaptureDir, startSiteProxy } from "../tests/sites/proxy.mjs";
 
 const PROFILES = {
   good: { rtt_ms: 30, down_kbps: 10_000, up_kbps: 5_000, loss: 0 },
@@ -70,7 +70,13 @@ const { values: opts, positionals } = parseArgs({
 
 const name = positionals[0];
 if (!name) usage(1);
-const archiveDir = path.join(CAPTURES_ROOT, name);
+let archiveDir;
+try {
+  archiveDir = resolveCaptureDir(name, CAPTURES_ROOT);
+} catch (err) {
+  console.error(err.message);
+  process.exit(1);
+}
 
 async function cmdInspect() {
   const manifest = JSON.parse(await fsp.readFile(path.join(archiveDir, "manifest.json"), "utf8"));
@@ -134,11 +140,17 @@ async function cmdRecord() {
   const startUrl = positionals[1];
   if (!startUrl) usage(1);
   const flowName = opts.flow ?? (startUrl.includes("youtube.com") ? "youtube" : "page-load");
+  if (flowName !== "interactive" && !FLOWS[flowName]) {
+    throw new Error(`Unknown flow "${flowName}". Available: ${Object.keys(FLOWS).join(", ")}, interactive`);
+  }
   const basePort = Number(opts.port);
 
-  await fsp.rm(archiveDir, { recursive: true, force: true });
-  const proxy = await startSiteProxy({ mode: "record", dir: archiveDir, startUrl });
+  await fsp.mkdir(CAPTURES_ROOT, { recursive: true });
+  const stagingDir = await fsp.mkdtemp(path.join(CAPTURES_ROOT, `.staging-${name}-`));
+  const caDir = path.join(CAPTURES_ROOT, "_ca");
+  const proxy = await startSiteProxy({ mode: "record", dir: stagingDir, caDir, startUrl });
   const stops = [() => proxy.stop()];
+  let succeeded = false;
   try {
     const server = await startBrowsish({
       bin: opts.bin,
@@ -161,7 +173,6 @@ async function cmdRecord() {
       await new Promise((resolve) => rl.question("", () => { rl.close(); resolve(); }));
     } else {
       const flow = FLOWS[flowName];
-      if (!flow) throw new Error(`Unknown flow "${flowName}". Available: ${Object.keys(FLOWS).join(", ")}, interactive`);
       const chrome = await startHeadlessChrome({ bin: opts.chrome, cdpPort: basePort + 2 });
       stops.push(chrome.stop);
       const viewer = await openTab(chrome.cdp, `${server.base}/?bare=1&transport=ws&record=0&worker=0`);
@@ -180,8 +191,35 @@ async function cmdRecord() {
         recordAction: (a) => proxy.recordAction(a),
       });
     }
+    succeeded = true;
   } finally {
     for (const stop of stops.reverse()) await stop();
+    if (!succeeded) {
+      await fsp.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+  const backupDir = `${archiveDir}.old-${process.pid}-${Date.now()}`;
+  let movedOld = false;
+  try {
+    await fsp.rename(archiveDir, backupDir);
+    movedOld = true;
+  } catch (err) {
+    if (err?.code !== "ENOENT") {
+      await fsp.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+      throw err;
+    }
+  }
+  try {
+    await fsp.rename(stagingDir, archiveDir);
+  } catch (err) {
+    if (movedOld) {
+      await fsp.rename(backupDir, archiveDir).catch(() => {});
+    }
+    await fsp.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
+  if (movedOld) {
+    await fsp.rm(backupDir, { recursive: true, force: true }).catch(() => {});
   }
   await cmdInspect();
 }

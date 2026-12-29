@@ -8,11 +8,13 @@ import { once } from "node:events";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { execFileSync } from "node:child_process";
 import {
   isBeaconRequest,
   normalizeUrl,
   parseMediaRange,
   ReplayMatcher,
+  resolveCaptureDir,
   semanticPostKey,
   startSiteProxy,
 } from "./proxy.mjs";
@@ -120,4 +122,91 @@ test("startSiteProxy records HTTP exchanges and replays them offline after origi
   assert.equal(JSON.parse(rep2.body).id, "42");
   assert.equal(rep3.status, 204);
   assert.equal(replayer.stats.misses.length, 0);
+});
+
+test("resolveCaptureDir rejects path traversal, dots, slashes, and reserved _ca", () => {
+  const root = path.resolve("/tmp/fake-captures");
+  for (const bad of ["..", ".", "../repo", "a/b", "a\\b", "_ca", ".hidden", "", "foo/.."]) {
+    assert.throws(() => resolveCaptureDir(bad, root), `expected "${bad}" to be rejected`);
+  }
+  assert.equal(resolveCaptureDir("youtube", root), path.join(root, "youtube"));
+  assert.equal(resolveCaptureDir("cnn-2026.v1_a", root), path.join(root, "cnn-2026.v1_a"));
+});
+
+test("site-capture CLI rejects '..' without deleting the working directory", async (t) => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "browsish-site-cap-guard-"));
+  t.after(() => fsp.rm(tmpDir, { recursive: true, force: true }));
+  const sentinel = path.join(tmpDir, "keep-me.txt");
+  await fsp.writeFile(sentinel, "intact");
+
+  let failed = false;
+  try {
+    execFileSync(
+      process.execPath,
+      [path.resolve("scripts/site-capture.mjs"), "record", "..", "https://example.com/"],
+      { cwd: tmpDir, stdio: "pipe" },
+    );
+  } catch (err) {
+    failed = err.status !== 0;
+  }
+  assert.ok(failed, "CLI must reject '..' capture name");
+  assert.equal(await fsp.readFile(sentinel, "utf8"), "intact");
+});
+
+test("ReplayMatcher handles open-ended ranges, contiguous stitching, and missing prefixes without corruption", () => {
+  const seg0 = Buffer.alloc(1000);
+  const seg1 = Buffer.alloc(1000);
+  for (let i = 0; i < 1000; i++) {
+    seg0[i] = i & 0xff;
+    seg1[i] = (i + 1000) & 0xff;
+  }
+  const makeEntry = (start, end, sha, total) => ({
+    method: "GET",
+    url: "https://cdn.example/video.mp4",
+    normalizedUrl: normalizeUrl("https://cdn.example/video.mp4"),
+    range: `bytes=${start}-${end}`,
+    postKey: "",
+    status: 206,
+    headers: {
+      "content-type": "video/mp4",
+      "content-range": `bytes ${start}-${end}/${total}`,
+    },
+    bodySha256: sha,
+    bodyBytes: end - start + 1,
+  });
+  const bodies = new Map([["s0", seg0], ["s1", seg1]]);
+  const matcher = new ReplayMatcher(
+    [makeEntry(0, 999, "s0", 2000), makeEntry(1000, 1999, "s1", 2000)],
+    (sha) => bodies.get(sha),
+  );
+
+  // Open-ended range starting inside the second segment must NOT pick seg0 (0-999)
+  const open = matcher.match("GET", "https://cdn.example/video.mp4", { range: "bytes=1500-" }, Buffer.alloc(0));
+  assert.ok(open);
+  assert.equal(open.status, 206);
+  assert.equal(open.body.length, 500);
+  assert.equal(open.headers["content-range"], "bytes 1500-1999/2000");
+  assert.deepEqual(open.body, seg1.subarray(500, 1000));
+
+  // Cross-segment range stitches contiguous bytes cleanly
+  const stitched = matcher.match("GET", "https://cdn.example/video.mp4", { range: "bytes=500-1499" }, Buffer.alloc(0));
+  assert.ok(stitched);
+  assert.equal(stitched.body.length, 1000);
+  assert.equal(stitched.headers["content-range"], "bytes 500-1499/2000");
+  assert.deepEqual(stitched.body, Buffer.concat([seg0.subarray(500, 1000), seg1.subarray(0, 500)]));
+
+  // Missing prefix (only 1000-1999 recorded, request 900-1099) must miss, never mislabel bytes 1000-1099 as 900-999
+  const onlySecond = new ReplayMatcher([makeEntry(1000, 1999, "s1", 2000)], (sha) => bodies.get(sha));
+  const missingPrefix = onlySecond.match("GET", "https://cdn.example/video.mp4", { range: "bytes=900-1099" }, Buffer.alloc(0));
+  assert.equal(missingPrefix, null);
+
+  // Gap between recorded segments (0-999 and 1500-1999): Range header stops at gap (honest 500-999), never bridges
+  const gapped = new ReplayMatcher(
+    [makeEntry(0, 999, "s0", 2000), makeEntry(1500, 1999, "s1", 2000)],
+    (sha) => (sha === "s0" ? seg0 : seg1.subarray(500, 1000)),
+  );
+  const partialAtGap = gapped.match("GET", "https://cdn.example/video.mp4", { range: "bytes=500-1799" }, Buffer.alloc(0));
+  assert.ok(partialAtGap);
+  assert.equal(partialAtGap.headers["content-range"], "bytes 500-999/2000");
+  assert.equal(partialAtGap.body.length, 500);
 });

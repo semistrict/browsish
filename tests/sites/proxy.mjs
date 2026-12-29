@@ -366,46 +366,53 @@ export class ReplayMatcher {
       if (segments && segments.length > 0) {
         const reqStart = mr.start;
         const reqEnd = mr.end;
-        // Exact enclosing segment first
-        const enclosing = segments.find((s) => s.start <= reqStart && (reqEnd === null || s.end >= reqEnd));
-        if (enclosing) {
-          const full = this.loadBody(enclosing.entry.bodySha256);
-          const sliceStart = Math.max(0, reqStart - enclosing.start);
-          const sliceEnd = reqEnd === null ? full.length : Math.min(full.length, reqEnd - enclosing.start + 1);
-          const sliced = full.subarray(sliceStart, sliceEnd);
-          const outHeaders = { ...enclosing.entry.headers, "content-length": String(sliced.length) };
+        // Collect only segments that overlap [reqStart, reqEnd ?? Infinity], ordered by start.
+        const candidates = segments
+          .filter((s) => s.end >= reqStart && (reqEnd === null || s.start <= reqEnd))
+          .sort((a, b) => a.start - b.start || b.end - a.end);
+        // Assemble strictly contiguous bytes starting at reqStart; never fabricate a prefix
+        // from a later segment or bridge a missing gap.
+        let cursor = reqStart;
+        const chunks = [];
+        let templateEntry = null;
+        let totalLength = "*";
+        for (const seg of candidates) {
+          if (seg.end < cursor) continue;
+          if (seg.start > cursor) break;
+          const full = this.loadBody(seg.entry.bodySha256);
+          const sliceStart = cursor - seg.start;
+          if (sliceStart >= full.length) break;
+          const segEndExclusive = reqEnd === null
+            ? full.length
+            : Math.min(full.length, reqEnd - seg.start + 1);
+          if (segEndExclusive <= sliceStart) break;
+          if (!templateEntry) {
+            templateEntry = seg.entry;
+            const cr = seg.entry.headers?.["content-range"];
+            const totalMatch = typeof cr === "string" ? cr.match(/\/(\d+)$/) : null;
+            if (totalMatch) totalLength = totalMatch[1];
+          }
+          chunks.push(full.subarray(sliceStart, segEndExclusive));
+          cursor += segEndExclusive - sliceStart;
+          if (reqEnd !== null && cursor > reqEnd) break;
+        }
+        const assembledLen = cursor - reqStart;
+        const complete = reqEnd === null || cursor > reqEnd;
+        // For HTTP Range header requests, returning an honest contiguous prefix as 206 is valid;
+        // for query-param range requests (e.g. YouTube `?range=a-b` returning 200), require full
+        // coverage so truncated chunks cannot corrupt MSE.
+        if (assembledLen > 0 && templateEntry && (complete || mr.via === "header")) {
+          const body = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+          const outHeaders = { ...templateEntry.headers, "content-length": String(body.length) };
           if (mr.via === "header") {
-            outHeaders["content-range"] = `bytes ${reqStart}-${reqStart + sliced.length - 1}/*`;
+            outHeaders["content-range"] = `bytes ${reqStart}-${reqStart + body.length - 1}/${totalLength}`;
           }
           return {
-            tier: "range-slice",
-            status: mr.via === "header" ? 206 : enclosing.entry.status,
+            tier: chunks.length === 1 && complete ? "range-slice" : "range-stitch",
+            status: mr.via === "header" ? 206 : templateEntry.status,
             headers: outHeaders,
-            body: sliced,
+            body,
           };
-        }
-        // Fallback: stitch overlapping segments starting at reqStart
-        const overlapping = segments
-          .filter((s) => s.end >= reqStart && (reqEnd === null || s.start <= reqEnd))
-          .sort((a, b) => a.start - b.start);
-        if (overlapping.length > 0) {
-          const first = overlapping[0];
-          const full = this.loadBody(first.entry.bodySha256);
-          const sliceStart = Math.max(0, reqStart - first.start);
-          const sliceEnd = reqEnd === null ? full.length : Math.min(full.length, reqEnd - first.start + 1);
-          if (sliceEnd > sliceStart) {
-            const sliced = full.subarray(sliceStart, sliceEnd);
-            const outHeaders = { ...first.entry.headers, "content-length": String(sliced.length) };
-            if (mr.via === "header") {
-              outHeaders["content-range"] = `bytes ${reqStart}-${reqStart + sliced.length - 1}/*`;
-            }
-            return {
-              tier: "range-partial",
-              status: mr.via === "header" ? 206 : first.entry.status,
-              headers: outHeaders,
-              body: sliced,
-            };
-          }
         }
       }
     }
@@ -426,6 +433,32 @@ function pushMap(map, key, value) {
     map.set(key, list);
   }
   list.push(value);
+}
+
+const SAFE_CAPTURE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+/**
+ * Resolves a capture name to a direct child of `capturesRoot`, rejecting path
+ * traversal (`..`, `.`, slashes), leading dots, and the reserved `_ca` directory.
+ */
+export function resolveCaptureDir(captureName, capturesRoot) {
+  if (
+    typeof captureName !== "string" ||
+    !SAFE_CAPTURE_NAME.test(captureName) ||
+    captureName === "." ||
+    captureName === ".." ||
+    captureName === "_ca"
+  ) {
+    throw new Error(
+      `Invalid capture name "${captureName}": must be a single safe name (letters, digits, '.', '_', '-', not '_ca')`,
+    );
+  }
+  const root = path.resolve(capturesRoot);
+  const resolved = path.resolve(root, captureName);
+  if (path.dirname(resolved) !== root || resolved === root) {
+    throw new Error(`Capture name "${captureName}" escapes captures root`);
+  }
+  return resolved;
 }
 
 /**
