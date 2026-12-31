@@ -246,3 +246,52 @@ test("runner checks only mint normal links to an explicitly selected disposable 
   assert.equal((await operator.json()).url, admin.headers.get("location"));
   assert.deepEqual(calls, [instanceId, instanceId]);
 });
+
+for (const backend of [config, fleet]) {
+  test(`${backend.backend ?? "direct"} recovers a lost start acknowledgement without a second VM`, async t => {
+    let boot = null;
+    const restore = () => new Runner(backend, images, boot, id => { boot = id; });
+    const live = new Set();
+    let offline = true;
+    let starts = 0;
+    t.mock.method(globalThis, "fetch", async (url, init) => {
+      const id = init.headers.get("x-runner-id") ?? url.pathname.split("/")[3];
+      const op = init.headers.get("x-runner-op") ?? url.pathname.split("/")[4];
+      assert.equal(id, boot);
+      if (op === "start" || op === "create") {
+        assert.equal(live.size, 0);
+        live.add(id);
+        starts++;
+      } else {
+        assert.ok(live.has(id));
+        if (op === "stop") {
+          live.delete(id);
+          return new Response(null, { status: 204 });
+        }
+        assert.equal(op, "renew");
+      }
+      if (offline) return new Response(null, { status: 503 });
+      return backend === fleet
+        ? Response.json({ id, state: "running", expiresAt: Date.now() + 300000 })
+        : new Response(null, { status: 204 });
+    });
+
+    const options = { image: images.boot };
+    await assert.rejects(restore().start(options), /503/);
+    const first = boot;
+    await assert.rejects(restore().setInactivityTimeout(), /503/);
+    await assert.rejects(restore().start(options), /already has a VM/);
+    offline = false;
+    await restore().setInactivityTimeout();
+    assert.equal(boot, first);
+    assert.equal(starts, 1);
+    await restore().destroy();
+    assert.equal(boot, null);
+    await restore().start(options);
+    assert.notEqual(boot, first);
+    assert.equal(starts, 2);
+    await restore().destroy();
+    assert.equal(live.size, 0);
+    assert.equal(boot, null);
+  });
+}

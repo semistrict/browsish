@@ -10,6 +10,27 @@ runtime from R2 using the existing `browsish-runtime` script. Build a new boot i
 changing that script, `browsish-volume`, the guest agent, the pinned cladefs binaries or the
 boot Dockerfile. No build session, repo checkout or Git credentials belong in the VM.
 
+## Placement and outage recovery
+
+Cloudflare Containers are the default for new placements. An exact instance selection
+(or the wildcard) opts browsers into the configured direct node or Hotbed fleet. The
+runtime importer always uses Cloudflare. Removing an instance from the selection leaves
+its recorded VM in place until it stops. Drain VMs before removing or changing endpoints.
+
+A failed start response can mean the VM is already running. Retry against the recorded
+boot ID after connectivity returns. A timeout or 503 does not authorize a second start
+or automatic fallback to Cloudflare. A successful stop or a 410 with the matching
+runner or sandbox state header set to `gone` clears that placement. A subsequent cold
+start can then use the current selection.
+
+Run `node --test deploy/cloudflare/test-{runner,idle-policy}.mjs` with Node 24 and
+workspace dependencies installed to check placement recovery and idle policy locally.
+The tests simulate controller responses. Before approving a hosted placement, use a
+disposable profile in isolated staging to reconnect, observe an actual idle stop, wake
+and clean up. Confirm only one browser survives a controller outage. On Firecracker,
+check DNS and navigate to a fresh test hostname both with the desktop exit active and
+after stopping it. The namespace test in `test-dns.sh` checks routing and cleanup only.
+
 ## Hotbed fleet
 
 Use a Hotbed controller and Linux amd64 workers with the sandbox API enabled. Hotbed selects an
