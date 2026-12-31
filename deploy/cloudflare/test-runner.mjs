@@ -69,6 +69,21 @@ test("an outage preserves placement, confirmed loss frees it", async t => {
 
 const fleet = { ...config, backend: "hotbed", image: "browsish-boot" };
 
+test("Hotbed viewer requests stay under the normalized guest port path", async t => {
+  const id = "a".repeat(32);
+  const runner = new Runner(fleet, images, id, () => {});
+  const port = runner.getTcpPort(4747);
+  const call = t.mock.method(globalThis, "fetch", async url => {
+    assert.equal(url.pathname, `/v1/sandboxes/${id}/ports/4747/stop`);
+    return new Response(null, { status: 204 });
+  });
+  await port.fetch("http://container/folder/../stop", { method: "POST" });
+  assert.equal((await port.fetch("data:text/plain,invalid")).status, 400);
+  const invalid = new Runner(fleet, images, "bad-id", () => {});
+  await assert.rejects(invalid.getTcpPort(4747).fetch("http://container/"), /Invalid Hotbed sandbox ID/);
+  assert.equal(call.mock.callCount(), 1);
+});
+
 test("Hotbed requires an explicit operator image and a known backend", () => {
   assert.deepEqual(runnerConfig(JSON.stringify(fleet)), fleet);
   for (const invalid of [

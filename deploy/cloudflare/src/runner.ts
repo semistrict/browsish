@@ -78,10 +78,18 @@ export class Runner implements ContainerExecRunner {
     // beneath a declared guest port, even for a path starting with "//".
     const fleet = this.config.backend === "hotbed";
     if (fleet) {
+      if (!/^[0-9a-f]{32}$/.test(id)) throw new Error("Invalid Hotbed sandbox ID");
       const base = `/v1/sandboxes/${id}`;
-      url.pathname = typeof op === "number"
-        ? `${base}/ports/${op}${target.pathname}`
-        : `${base}/${op === "start" ? "create" : op}`;
+      if (typeof op === "number") {
+        const prefix = `${base}/ports/${op}`;
+        url.pathname = prefix + target.pathname;
+        // Check the URL after the setter has normalized the complete path.
+        if (!url.pathname.startsWith(prefix + "/")) {
+          return new Response("Invalid guest path", { status: 400 });
+        }
+      } else {
+        url.pathname = `${base}/${op === "start" ? "create" : op}`;
+      }
       headers.set("X-Sandbox-Key", this.config.token);
     } else {
       url.pathname = target.pathname;

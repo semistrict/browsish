@@ -28,7 +28,9 @@ browser by replaying its start environment. Sleep it and wake it to request fres
 2. Register the same archive on every eligible worker before starting it. Install it as
    `sandboxes/browsish-boot-v1.tar` beneath that node's `machined --images` directory. Check
    its SHA-256 against the build output and use a fresh alias for each new archive. Reserve
-   2 vCPUs, 4096 MiB RAM and 20 GiB sparse disk per VM. Only include trusted production
+   2 vCPUs, 4096 MiB RAM and 20 GiB sparse disk per VM. Use the worker's managed kernel
+   matching its machined protocol. A system-wide cladefs kernel can be older. Check the active
+   path and digest with `hotbed worker kernel --json` where available. Only include trusted production
    machines in the eligible pool. The browser guest receives the profile storage credentials.
 3. Authorize a service key for this image in Hotbed's `SANDBOX_CLIENTS`. In a private file
    outside the checkout, configure Browsish with the HTTPS controller origin, the alias without
