@@ -1,6 +1,12 @@
 import type { ContainerExecRunner } from "@browsish/control-plane/profile_volume";
 
+interface RunnerCheck {
+  instanceId: string;
+  automation?: { sha256: string; expiresAt: number };
+}
+
 interface CommonConfig {
+  check?: RunnerCheck;
   origin: string;
   token: string;
   instances: string[] | "*";
@@ -20,14 +26,27 @@ export const RUNNER_SIZE = { vcpu: 2, memoryMib: 4096, diskMb: 20480 } as const;
 export function runnerConfig(raw: string | undefined): Config | null {
   if (!raw) return null;
   try {
-    const { origin, token, instances, backend, image } = JSON.parse(raw);
+    const { origin, token, instances, backend, image, check } = JSON.parse(raw);
     const url = new URL(origin);
     if (
       url.protocol === "https:" && origin === url.origin &&
       typeof token === "string" && /^[a-f0-9]{64}$/.test(token) &&
       (instances === "*" || (Array.isArray(instances) && instances.every(id => typeof id === "string")))
     ) {
-      const common = { origin, token, instances };
+      const common: CommonConfig = { origin, token, instances };
+      if (check !== undefined) {
+        // A deployment check can never target a user's browser or a system DO.
+        const { instanceId, automation } = check;
+        if (typeof instanceId !== "string" || !/^check-[a-f0-9]{24}$/.test(instanceId) ||
+            (instances !== "*" && !instances.includes(instanceId))) throw new Error();
+        common.check = { instanceId };
+        if (automation !== undefined) {
+          const { sha256, expiresAt } = automation;
+          if (typeof sha256 !== "string" || !/^[a-f0-9]{64}$/.test(sha256) ||
+              !Number.isSafeInteger(expiresAt) || expiresAt <= 0) throw new Error();
+          common.check.automation = { sha256, expiresAt };
+        }
+      }
       if ((backend === undefined || backend === "direct") && image === undefined) return common;
       if (backend === "hotbed" && typeof image === "string" && image.trim() && image === image.trim()) {
         return { ...common, backend, image };
@@ -41,6 +60,31 @@ export function runnerConfig(raw: string | undefined): Config | null {
 export function selected(config: Config | null, id: string | null): boolean {
   return !!config && !!id && !id.startsWith("~") &&
     (config.instances === "*" || config.instances.includes(id));
+}
+
+/** Operators get a normal short link to the same disposable profile as the admin page.
+ * The optional deployment credential is independent of the VM service key. */
+export async function runnerCheck(
+  request: Request,
+  config: Config | null,
+  isAdmin: boolean,
+  mint: (instanceId: string) => Promise<string>,
+): Promise<Response> {
+  const headers = { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" };
+  const check = config?.check;
+  if (!check) return new Response(null, { status: 404, headers });
+  if (request.method === "GET" && isAdmin) {
+    const location = await mint(check.instanceId);
+    return new Response(null, { status: 302, headers: { ...headers, Location: location } });
+  }
+  const key = request.headers.get("Authorization")?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];
+  const grant = check.automation;
+  if (request.method === "POST" && key && grant && Date.now() < grant.expiresAt) {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key));
+    const hex = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+    if (hex === grant.sha256) return Response.json({ url: await mint(check.instanceId) }, { headers });
+  }
+  return new Response(null, { status: 403, headers });
 }
 
 export class Runner implements ContainerExecRunner {

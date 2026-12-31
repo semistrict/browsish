@@ -118,6 +118,21 @@ host. For rollback ship with `instances: []`, sleep every running self-hosted br
 wake on Cloudflare. Drain before switching backends, changing the origin, rotating keys or
 removing the secret.
 
+### Test without moving an existing browser
+
+Choose a fresh instance ID consisting of `check-` and 24 random lowercase hex digits. Put it
+in `instances` and set `check.instanceId` to the same value in the private runner JSON. After
+shipping, signed-in Browsish admins can open `/admin/runner`. It redirects to a normal short
+link for that one shared test profile. Treat it as disposable and keep personal data out of it.
+Omitting `check` disables the entry point. Remove it before draining that ID.
+
+For an automated deployment test, optionally set `check.automation` to an object containing
+`sha256` (lowercase hex SHA-256 of a separate random 64-character hex string, no newline)
+and `expiresAt` (a near-term Unix timestamp in milliseconds). POST to the same path with the
+string as a Bearer credential to receive a JSON `url` for the profile test. Keep the credential
+and returned link private. The request cannot select a profile. Expiry ends link issuance for
+automation. Regular link expiry and device grants apply to links already issued.
+
 ## Operations and trust
 
 The Worker saves a random ID for each VM in the browser's Durable Object before starting it.

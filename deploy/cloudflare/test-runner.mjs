@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { Runner, runnerConfig, selected } from "./src/runner.ts";
+import { Runner, runnerCheck, runnerConfig, selected } from "./src/runner.ts";
 
 const config = { origin: "https://node.example.com", token: "a".repeat(64), instances: ["a"] };
 const images = { boot: "tiny", browsish: "full" };
@@ -206,4 +206,39 @@ test("a delayed loss response cannot retire a replacement VM", async t => {
   await pending;
   assert.equal(boot, second);
   assert.ok(runner.running);
+});
+
+test("runner checks only mint normal links to an explicitly selected disposable profile", async () => {
+  const instanceId = "check-" + "a".repeat(24);
+  const key = "b".repeat(64);
+  const { createHash } = await import("node:crypto");
+  const sha256 = createHash("sha256").update(key).digest("hex");
+  const parse = (id, instances, automation) => runnerConfig(JSON.stringify({
+    ...fleet, instances, check: { instanceId: id, automation },
+  }));
+  const calls = [];
+  const mint = async id => { calls.push(id); return "https://example.com/i/short/"; };
+  const run = (c, admin, method = "GET", token = "") => runnerCheck(
+    new Request("https://example.com/admin/runner?instanceId=somebody", {
+      method, headers: { Authorization: "Bearer " + token },
+    }), c, admin, mint,
+  );
+  for (const id of ["u-0123456789-browser", "~runtime", "check-", null])
+    assert.throws(() => parse(id, "*"), /Invalid/);
+  assert.throws(() => parse(instanceId, []), /Invalid/);
+  assert.throws(() => parse(instanceId, "*", { sha256 }), /Invalid/);
+  const check = parse(instanceId, [instanceId], { sha256, expiresAt: Date.now() + 60000 });
+  assert.equal((await run(fleet, true)).status, 404);
+  assert.equal((await run(check, false, "GET", key)).status, 403);
+  assert.equal((await run(check, true, "POST", fleet.token)).status, 403);
+  assert.equal((await run(parse(instanceId, "*"), false, "POST", key)).status, 403);
+  const expired = parse(instanceId, "*", { sha256, expiresAt: Date.now() - 1 });
+  assert.equal((await run(expired, false, "POST", key)).status, 403);
+  assert.deepEqual(calls, []);
+  const admin = await run(check, true);
+  assert.equal(admin.status, 302);
+  assert.equal(admin.headers.get("cache-control"), "no-store");
+  const operator = await run(check, false, "POST", key);
+  assert.equal((await operator.json()).url, admin.headers.get("location"));
+  assert.deepEqual(calls, [instanceId, instanceId]);
 });

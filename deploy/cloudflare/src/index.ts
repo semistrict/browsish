@@ -1,4 +1,4 @@
-import { RUNNER_SIZE, Runner, runnerConfig, selected } from "./runner";
+import { RUNNER_SIZE, Runner, runnerCheck, runnerConfig, selected } from "./runner";
 import { DurableObject } from "cloudflare:workers";
 import { buildInjectedClientSnippet } from "@browsish/control-plane/client_snippet";
 import { shimKeyEvent } from "@browsish/control-plane/key_event_shim";
@@ -6983,6 +6983,29 @@ export default {
         Response.json({ error: "Method not allowed" }, { status: 405 }),
         resolved.setCookie,
       );
+    }
+
+    if (url.pathname === "/admin/runner") {
+      const config = runnerConfig(env.BROWSISH_RUNNER);
+      const resolved = request.method === "GET" && config?.check
+        ? await bouncer.getSession(request)
+        : null;
+      if (resolved && !resolved.user) {
+        return appendSetCookie(renderLoginPage({
+          issuerHost,
+          waitlist: bouncer.policy.waitlist === true,
+          newUserLimitMinutes: parseNewUserLimitMinutes(env.BROWSISH_NEW_USER_LIMIT_MINUTES),
+          errorMessage: null,
+          returnTo: url.pathname,
+          extensionIds: autoAuthExtensionIds(env, url, bouncer),
+          autoAuth: !url.searchParams.has("bouncer_error") && !url.searchParams.has("signed_out"),
+        }), resolved.setCookie);
+      }
+      const response = await runnerCheck(request, config, !!resolved?.user?.isAdmin, instanceId =>
+        mintShortLinkUrl(linkRegistry(env), url.origin, {
+          instanceId, mode: "rw", startUrl: null, tab: null, site: null,
+        }));
+      return appendSetCookie(response, resolved?.setCookie ?? []);
     }
 
     // --- Problem reports for admins (reports_admin.ts) ---
