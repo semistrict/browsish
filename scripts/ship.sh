@@ -161,6 +161,8 @@ ship_cloudflare() {
     ' "$runner" || die "invalid --runner file"
   fi
 
+  say "Checking Rust session and protocol code"
+  cargo test --locked -p browsish-server -p bvs-proto -p bvs-producer-chromium
   say "Installing workspace dependencies and checking the Workers"
   pnpm install --frozen-lockfile --silent
   (cd "$cf_dir" && pnpm run typecheck && pnpm test)
@@ -172,6 +174,10 @@ ship_cloudflare() {
   live="$(live_version)"
   echo "live: version $(jq -r .number <<<"$live") ($(jq -r '.annotations["workers/message"] // ""' <<<"$live"))"
   stage_bin "$(jq -r '.containers[0].images.browsish' <<<"$live")"
+  say "Testing the packaged browser through a disconnected and reconnected viewer"
+  mkdir -p "$root/target"
+  docker build --platform linux/amd64 --iidfile "$root/target/session-image" "$cf_dir"
+  scripts/test-release-session.sh "$(cat "$root/target/session-image")"
 
   # Deploy the collector before browsish so it can already read any newer cladefs bucket
   # metadata/gates before new browsish containers boot and upgrade the shared bucket.
