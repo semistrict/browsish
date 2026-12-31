@@ -1,5 +1,12 @@
 # browsish Roadmap
 
+## Hosted launch qualification
+
+The [first-session guide and client matrix](FIRST_SESSION.md) describe the proposed pilot. Cloudflare Containers is the first proposed placement. Hotbed and dedicated Linux Firecracker runners need separate qualification. The milestones below track engineering work. A checked box does not certify a hosted configuration.
+
+- [ ] Identify the candidate build and placement, then follow the guide with a fresh synthetic account on each proposed client.
+- [ ] Verify first input, foreground return, reconnect, saved profile recovery after sleep, trial exhaustion, share termination for connected and returning guests, and report delivery.
+
 ## Milestone 1 — Protocol, Daemon & 120fps CanvasKit Client *(Done)*
 - [x] Architecture & BVS v1 protocol spec
 - [x] `bvs-proto`: canonical Rust binary encoder/decoder + zstd frame compression + round-trip unit tests
@@ -22,9 +29,9 @@
 
 ## Milestone 4 — Daily-Driver Polish, Media & Remote Deployment *(In Progress)*
 - [x] Interaction polish: live hover cursors (`pointer`, `text`), clipboard sync (`Cmd+C`/`Cmd+V`), macOS/Linux shortcuts, accurate back/forward & title state
-- [x] Multi-tab persistent sessions (seamless cross-device reconnect with delta resource sync)
+- [x] Multi-tab sessions with cross-device reconnect and delta resource sync while the browser runs
 - [x] Accessibility tree (`AXTree`) propagation over BVS to a semantic client DOM overlay (roles, names, bounds, focus, live regions for VoiceOver/NVDA)
 - [x] `<video>` and `<canvas>` / WebGL `ExternalTexture` pipeline (`cc::TextureLayerImpl` & `VideoFrameSubmitter` → `UpdateExternalTexture` / WebCodecs `VideoDecoder` → CanvasKit WebGL texture) + WebCodecs Opus/PCM WebAudio player
 - [x] WebTransport (HTTP/3 QUIC) server (`wtransport` + self-signed 14-day ECDSA / CA PEM + zero-HoL-blocking uni media streams) & client (`BvsAutoTransport` with automatic WebSocket fallback), plus Linux build & systemd WAN deployment tooling (`chromium/build_linux.sh`, `deploy/browsish-server.service`, `docs/DEPLOY.md`)
-- [ ] Run one-time Linux `browsish-chromium` build (`./chromium/build_linux.sh`) & deploy live to a remote WAN host
+- [ ] Qualify the packaged Chromium build (`./chromium/build_single_binary.sh --chrome`) on each proposed hosted placement
 - [x] Native Rust desktop client MVP for macOS (`crates/browsish-desktop`: `skia-safe` Metal + native AppKit chrome + remote WebSocket/capability-URL support) sharing `bvs-proto`
