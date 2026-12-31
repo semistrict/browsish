@@ -1,0 +1,21 @@
+[Unit]
+Description=Browsish microVM runner (loopback only)
+Requires=browsish-vm.service
+After=browsish-vm.service
+
+[Service]
+ExecStart=/usr/local/bin/browsish-runner -limit 1
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+# machined places the socket inside the per-VM UID’s mode-0700 jail.
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

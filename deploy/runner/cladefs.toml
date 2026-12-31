@@ -1,0 +1,18 @@
+# Only disposable VM root disks live here. Profiles and runtime versions use
+# the independent R2-backed daemon inside each guest.
+[daemon]
+vm_socket = "/run/browsish-vm/vm.sock"
+control_socket = "/run/browsish-vm/control.sock"
+token = 1
+
+[bucket]
+url = "file:///var/lib/browsish-runner/bucket"
+[kms]
+master_key_file = "/var/lib/browsish-runner/master.key"
+[memory]
+bytes = "1GiB"
+floor = "256MiB"
+[disk]
+ephemeral_journal = "/var/lib/browsish-runner/ephemeral"
+[[disks]]
+path = "/var/lib/browsish-runner/disk"

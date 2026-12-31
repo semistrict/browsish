@@ -1,0 +1,10 @@
+[Unit]
+Description=Dedicated Firecracker microVMs for Browsish
+After=local-fs.target
+
+[Service]
+RuntimeDirectory=browsish-vm
+RuntimeDirectoryMode=0700
+ExecStart=/usr/local/bin/machined --socket /run/browsish-vm/m.sock --images /var/lib/browsish-runner --state /run/browsish-vm/state --helper /usr/local/bin/firecracker --vm-uid-base 500000 --cgroup-base /sys/fs/cgroup/browsish-vms --cladefs-config /etc/browsish-runner/cladefs.toml
+Restart=on-failure
+RestartSec=5
