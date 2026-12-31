@@ -7,7 +7,7 @@ import { escapeHtml, renderCardPage } from "./ui.ts";
 export const PRIVACY_PATH = "/privacy";
 
 /** When the policy last changed. */
-const UPDATED = "9 December 2026";
+const UPDATED = "31 December 2026";
 
 export interface PrivacyPolicyEnv {
   /** Who runs this deployment, as the policy names them. */
@@ -108,7 +108,9 @@ export function renderPrivacyPage(env: PrivacyPolicyEnv, signInHost: string): Re
 
     <h2>Who else handles your data</h2>
     <ul>
-      <li><strong>Cloudflare</strong> runs Browsish's servers and storage.</li>
+      <li><strong>Cloudflare</strong> handles requests and stores profiles. Your browser runs in
+      an isolated virtual machine on Cloudflare or on a server managed by ${who}. That server
+      processes the contents of your profile and browsing session while the browser runs.</li>
       <li><strong>${signIn}</strong> signs you in.</li>
       <li><strong>Google</strong>, when you search from the address bar or install an extension;
       <strong>push services</strong> and <strong>Tailscale</strong>, if you turn them on; and the

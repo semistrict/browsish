@@ -1,3 +1,4 @@
+import { Runner, runnerConfig, selected } from "./runner";
 import { DurableObject } from "cloudflare:workers";
 import { buildInjectedClientSnippet } from "@browsish/control-plane/client_snippet";
 import { shimKeyEvent } from "@browsish/control-plane/key_event_shim";
@@ -263,6 +264,7 @@ export interface Env extends BouncerEnv, ProfileVolumeEnv, PrivacyMailEnv, Priva
   HANDOFF_CORS_ORIGINS?: string;
   /** Optional operator-managed WireGuard ISP egress pool (JSON or WireGuard .conf secret). */
   ISP_EGRESS_POOL?: string;
+  BROWSISH_RUNNER?: string;
 }
 
 /**
@@ -638,7 +640,7 @@ export class BrowsishContainer extends DurableObject<Env> {
    */
   private async isUpForTabLink(tab: string, site: string | null): Promise<boolean> {
     await this.startingPromise?.catch(() => {});
-    const container = this.ctx.container;
+    const container = this.machine();
     if (
       !container?.running ||
       !this.getState("active_image_ref") ||
@@ -664,7 +666,7 @@ export class BrowsishContainer extends DurableObject<Env> {
   }
 
   private isWarmAndReady(): boolean {
-    const container = this.ctx.container;
+    const container = this.machine();
     if (!container?.running) return false;
     if (this.startingPromise) return false;
     if (this.getState("volume_stopping") === "1") return false;
@@ -745,7 +747,7 @@ export class BrowsishContainer extends DurableObject<Env> {
     this.deviceGrants = new DeviceGrantStore(ctx.storage.sql);
     void ctx.blockConcurrencyWhile(async () => {
       this.initSchema();
-      const container = this.ctx.container;
+      const container = this.machine();
       if (container?.running) {
         await container
           .setInactivityTimeout(CONTAINER_SAFETY_INACTIVITY_MS)
@@ -1046,15 +1048,15 @@ export class BrowsishContainer extends DurableObject<Env> {
       }
     }
     const bootEnv = profileVolumeBootEnv(this.env, this.nextVolumeToken());
-    container.start({
-      // browsish-volume alone: the boot image has it, and starts sooner than the full image.
-      image: this.getBootImageRef() ?? this.getCurrentImageRef(),
-      instance: INSTANCE,
-      enableInternet: true,
-      entrypoint: ["sleep", "infinity"],
-      env: bootEnv,
-    });
     try {
+      await container.start({
+        // browsish-volume alone: the boot image has it, and starts sooner than the full image.
+        image: this.getBootImageRef() ?? this.getCurrentImageRef(),
+        instance: INSTANCE,
+        enableInternet: true,
+        entrypoint: ["sleep", "infinity"],
+        env: bootEnv,
+      });
       await this.waitForContainerShell();
       await new ProfileVolume(container, bootEnv).delete(cell);
     } finally {
@@ -1226,8 +1228,25 @@ export class BrowsishContainer extends DurableObject<Env> {
     };
   }
 
-  private requireContainer(): Container {
-    const container = this.ctx.container;
+  private runner: Runner | null = null;
+  private browserId: string | null = null;
+
+  private machine(): Container | Runner | undefined {
+    const cloud = this.ctx.container;
+    if (!cloud || cloud.running) return cloud;
+    if (!this.env.BROWSISH_RUNNER && !this.getState("runner_boot")) return cloud;
+    const boot = this.getState("runner_boot");
+    const config = runnerConfig(this.env.BROWSISH_RUNNER);
+    if (boot && !config) throw new Error("Drain runner VMs before removing BROWSISH_RUNNER");
+    if (!boot && !selected(config, this.browserId ?? this.getState("instance_id"))) return cloud;
+    return this.runner ??= new Runner(config!, cloud.images, boot, id => {
+      if (id) this.setState("runner_boot", id);
+      else this.deleteState("runner_boot");
+    });
+  }
+
+  private requireContainer(): Container | Runner {
+    const container = this.machine();
     if (!container) {
       throw new Error("Container binding is not configured on this Durable Object");
     }
@@ -1379,7 +1398,7 @@ export class BrowsishContainer extends DurableObject<Env> {
   private async importRuntimeVersion(imageRef: string): Promise<RuntimeVersion> {
     const container = this.requireContainer();
     const bootEnv = profileVolumeBootEnv(this.env, this.nextVolumeToken());
-    container.start({
+    await container.start({
       image: imageRef,
       instance: INSTANCE,
       enableInternet: true,
@@ -1398,7 +1417,7 @@ export class BrowsishContainer extends DurableObject<Env> {
   private async warmUpRuntime(bootImage: string, runtime: RuntimeVersion): Promise<RuntimeWarmup> {
     const container = this.requireContainer();
     const t0 = Date.now();
-    container.start({
+    await container.start({
       image: bootImage,
       instance: INSTANCE,
       enableInternet: true,
@@ -1540,6 +1559,9 @@ export class BrowsishContainer extends DurableObject<Env> {
     stdinText?: string,
   ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
     const container = this.requireContainer();
+    if (container instanceof Runner) {
+      return container.run(["/usr/local/bin/browsish-ctl", ...args], undefined, stdinText);
+    }
     const proc = await container.exec(["/usr/local/bin/browsish-ctl", ...args], {
       ...(stdinText !== undefined ? { stdin: "pipe" as const } : {}),
       stdout: "pipe",
@@ -1760,7 +1782,7 @@ export class BrowsishContainer extends DurableObject<Env> {
 
   /** Asks the built-in Loopin (container/mcp/loopin.mjs); null when the browser is not running. */
   async callLoopin(change?: LoopinChange): Promise<LoopinReading | null> {
-    const container = this.ctx.container;
+    const container = this.machine();
     if (!container?.running || !this.getState("active_image_ref") || this.getState("volume_stopping") === "1") {
       return null;
     }
@@ -1821,6 +1843,7 @@ export class BrowsishContainer extends DurableObject<Env> {
     if (!container.running) {
       return;
     }
+    if (container instanceof Runner) return container.destroy();
     const stopped = container.monitor().catch(() => {});
     await container.destroy(reason);
     await Promise.race([stopped, scheduler.wait(5000)]);
@@ -2030,7 +2053,7 @@ export class BrowsishContainer extends DurableObject<Env> {
 
     this.bootProgress = {
       stage: "starting",
-      detail: "Starting cloud container…",
+      detail: "Starting browser…",
       startedAt: Date.now(),
       error: null,
     };
@@ -2157,10 +2180,10 @@ export class BrowsishContainer extends DurableObject<Env> {
                 this.setBootProgress(
                   "starting",
                   directAttach
-                    ? "Booting cloud container & mounting saved profile…"
-                    : "Booting cloud container…",
+                    ? "Booting browser & mounting saved profile…"
+                    : "Booting browser…",
                 );
-                container.start({
+                await container.start({
                   image: rt ? bootImage! : targetImage,
                   instance: INSTANCE,
                   enableInternet: true,
@@ -2170,7 +2193,7 @@ export class BrowsishContainer extends DurableObject<Env> {
                 if (directAttach) {
                   // The runtime boots in seconds or not at all: fall back on the image sooner.
                   const healthz = await this.waitForHealthz(
-                    rt ? READY_TIMEOUT_MS : COLD_BOOT_READY_TIMEOUT_MS,
+                    rt && !(container instanceof Runner) ? READY_TIMEOUT_MS : COLD_BOOT_READY_TIMEOUT_MS,
                   );
                   const tReady = Date.now();
                   const totalMs = tReady - tStart;
@@ -2226,7 +2249,7 @@ export class BrowsishContainer extends DurableObject<Env> {
                 if (container.running) {
                   await this.destroyAndWait("Failed container startup").catch(() => {});
                 }
-                if (rt) {
+                if (rt && !(container instanceof Runner)) {
                   console.error(`[${instanceId}] Runtime ${rt.cell}@${rt.version} did not boot; retrying on the full image`);
                   tryRuntime = false;
                   this.setBootProgress("starting", "Retrying container startup…");
@@ -2582,6 +2605,14 @@ export class BrowsishContainer extends DurableObject<Env> {
     await this.exclusive(async () => {
       const container = this.requireContainer();
       const instanceId = this.getState("instance_id") ?? "default";
+      if (container instanceof Runner && container.running) {
+        try {
+          await container.setInactivityTimeout();
+        } catch {
+          await this.ctx.storage.setAlarm(Date.now() + ALARM_INTERVAL_MS);
+          return;
+        }
+      }
       if (!container.running) {
         this.deleteState("active_image_ref");
         await this.endOwnerQuotaLease(instanceId);
@@ -2641,9 +2672,11 @@ export class BrowsishContainer extends DurableObject<Env> {
         return;
       }
 
-      await container
-        .setInactivityTimeout(CONTAINER_SAFETY_INACTIVITY_MS)
-        .catch((err) => console.warn("Failed to refresh inactivity timeout:", err));
+      if (!(container instanceof Runner)) {
+        await container
+          .setInactivityTimeout(CONTAINER_SAFETY_INACTIVITY_MS)
+          .catch((err) => console.warn("Failed to refresh inactivity timeout:", err));
+      }
 
       const lastCheckpointMs = Number(this.getState("last_checkpoint_ms") ?? "0");
       // A volume's checkpoint uploads only what changed since the last one: take it every alarm.
@@ -2686,6 +2719,7 @@ export class BrowsishContainer extends DurableObject<Env> {
     if (!instanceId || (mode !== "r" && mode !== "rw")) {
       return new Response("Forbidden\n", { status: 403 });
     }
+    this.browserId = instanceId;
     if (ownerSubHeader && mode === "rw") {
       this.setState("owner_sub", ownerSubHeader);
     }
@@ -3089,7 +3123,8 @@ export class BrowsishContainer extends DurableObject<Env> {
       return Response.json({
         instanceId,
         mode,
-        instance: INSTANCE,
+        runner: container instanceof Runner ? "self-hosted" : "cloudflare",
+        instance: container instanceof Runner ? { vcpu: 2, memoryMib: 4096, diskMb: 20480 } : INSTANCE,
         idleShutdownMs: IDLE_SHUTDOWN_MS,
         inputIdleShutdownMs: INPUT_IDLE_SHUTDOWN_MS,
         running: container.running,
@@ -3795,7 +3830,7 @@ export class BrowsishContainer extends DurableObject<Env> {
         this.bootProgress?.detail ??
         (snapshot && snapshot.size_bytes > 0
           ? "Starting container and preparing your saved profile…"
-          : "Starting your cloud Chromium container…");
+          : "Starting Chromium…");
       // Kick off container startup immediately in the background.
       this.ctx.waitUntil(
         this.ensureRunning(instanceId, startUrl, publicOrigin, accountTs)

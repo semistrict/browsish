@@ -1,3 +1,4 @@
+import type { ContainerExecRunner } from "@browsish/control-plane/profile_volume";
 // browsish's runtime as a cladefs version (container/browsish-runtime): the full image ("browsish")
 // imported once per image, then booted by the small boot image ("boot"), which forks and mounts it,
 // so that a host pulls tens of MB rather than the full image.
@@ -198,10 +199,10 @@ const RUNTIME_CTL = "/usr/local/bin/browsish-runtime";
  * cladefsd, so it needs the boot's environment (`profileVolumeBootEnv`): pass it as `bootEnv`.
  */
 export class RuntimeCommands {
-  private readonly container: Container;
+  private readonly container: ContainerExecRunner;
   private readonly bootEnv?: Record<string, string>;
 
-  constructor(container: Container, bootEnv?: Record<string, string>) {
+  constructor(container: ContainerExecRunner, bootEnv?: Record<string, string>) {
     this.container = container;
     this.bootEnv = bootEnv;
   }

@@ -337,7 +337,8 @@ process.exit(0);
         env,
         input,
         encoding: "utf8",
-        timeout: 15_000,
+        // Each mocked ip command launches Node. Busy build hosts can need longer.
+        timeout: Number(process.env.BROWSISH_CTL_TEST_TIMEOUT_MS ?? 15_000),
       });
 
     const cleanup = () => {

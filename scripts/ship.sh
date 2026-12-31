@@ -3,13 +3,14 @@
 # notarized macOS app as a GitHub release. Push to main first; this runs from a checkout whose
 # HEAD is origin/main, with no uncommitted changes to tracked files.
 #
-#   scripts/ship.sh [cloudflare] [macos] [--chrome DIR] [--version X.Y.Z] [--notes TEXT]
+#   scripts/ship.sh [cloudflare] [macos] [--chrome DIR] [--runner FILE] [--version X.Y.Z] [--notes TEXT]
 #
 # Stages (both when none is named):
 #   cloudflare  browsish (Worker and its container images, rolled out), browsish-cladefs-gc and
 #               browsish-cladefs-probe, after their typechecks and tests. browsish's settings are
 #               carried over from the version its live deployment serves, and every Worker keeps
-#               its secrets (no --secrets-file). Then it waits until browsers boot the new full
+#               its secrets. --runner FILE sets only BROWSISH_RUNNER from a private JSON file
+#               (see deploy/runner/README.md). Then it waits until browsers boot the new full
 #               image from its runtime version (deploy/cloudflare/src/runtime.ts: imported once,
 #               then booted twice as a check and to record what a boot reads); they boot the full
 #               image itself meanwhile, and for good if the import fails.
@@ -41,11 +42,12 @@ ship_env="${BROWSISH_SHIP_ENV:-$HOME/.config/browsish/ship.env}"
 # shellcheck source=/dev/null
 if [[ -f $ship_env ]]; then set -a; . "$ship_env"; set +a; fi
 
-stages=() chrome="" version="" notes="" allow_binding_changes=0
+stages=() runner="" chrome="" version="" notes="" allow_binding_changes=0
 while (($#)); do
   case $1 in
     cloudflare | macos) stages+=("$1") ;;
     --chrome) chrome="$(cd "${2:?--chrome DIR}" && pwd)"; shift ;;
+    --runner) runner="$(realpath "${2:?--runner FILE}")"; shift ;;
     --version) version="${2:?--version X.Y.Z}"; shift ;;
     --notes) notes="${2:?--notes TEXT}"; shift ;;
     --allow-binding-changes) allow_binding_changes=1 ;;
@@ -108,7 +110,7 @@ cf_deploy() {
   log="$(mktemp)"
   for attempt in 1 2 3 4 5; do
     status=0
-    pnpm exec cf deploy --message "$message" 2>&1 | tee "$log" || status=$?
+    pnpm exec cf deploy --message "$message" "$@" 2>&1 | tee "$log" || status=$?
     ((status == 0)) && break
     grep -Eq '^failed commit on ref .*(timeout|connection reset|EOF)' "$log" || break
     ((attempt < 5)) && say "An image upload broke off; sending the layers that are missing (attempt $((attempt + 1)) of 5)"
@@ -150,6 +152,14 @@ stage_bin() {
 ship_cloudflare() {
   : "${CLOUDFLARE_ACCOUNT_ID:?set CLOUDFLARE_ACCOUNT_ID (environment or $ship_env)}"
   export CLOUDFLARE_ACCOUNT_ID
+  if [[ -n $runner ]]; then
+    # Validate with the same parser the Worker uses. Never put the token in argv.
+    node --input-type=module -e '
+      import { readFileSync } from "node:fs";
+      import { runnerConfig } from "./deploy/cloudflare/src/runner.ts";
+      if (!runnerConfig(readFileSync(process.argv[1], "utf8"))) process.exit(1);
+    ' "$runner" || die "invalid --runner file"
+  fi
 
   say "Installing workspace dependencies and checking the Workers"
   pnpm install --frozen-lockfile --silent
@@ -178,9 +188,25 @@ ship_cloudflare() {
     export BROWSISH_DOMAIN="${origin#https://}"
     [[ -n $BROWSISH_DOMAIN && -n ${BOUNCER_ADMINS:-} ]] || die "the live version has no BROWSISH_PUBLIC_ORIGIN or BOUNCER_ADMINS"
     unset BROWSISH_IMAGE_REF
-    cd "$cf_dir" && cf_deploy
+    cd "$cf_dir"
+    if [[ -n $runner ]]; then
+      private_dir="$(mktemp -d)"
+      trap 'rm -rf "$private_dir"' EXIT
+      jq -c '{BROWSISH_RUNNER: tojson}' "$runner" > "$private_dir/runner.json"
+      cf_deploy --secrets-file "$private_dir/runner.json"
+    else
+      cf_deploy
+    fi
   )
   after="$(live_version)"
+  if [[ -n $runner ]]; then
+    jq -e 'any(.bindings[]; .name=="BROWSISH_RUNNER" and .type=="secret_text")' <<<"$after" >/dev/null ||
+      die "missing BROWSISH_RUNNER secret after deploy"
+    # Only this one new binding is expected. Verify everything else as usual.
+    if ! jq -e 'any(.bindings[]; .name=="BROWSISH_RUNNER")' <<<"$live" >/dev/null; then
+      live="$(jq '.bindings += [{name:"BROWSISH_RUNNER",type:"secret_text"}]' <<<"$live")"
+    fi
+  fi
   if ((allow_binding_changes)); then
     diff <(bindings_of <<<"$live") <(bindings_of <<<"$after") || true
     echo "browsish: version $(jq -r .number <<<"$after"), binding changes allowed"
