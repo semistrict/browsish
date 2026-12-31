@@ -222,11 +222,11 @@ export function renderReportDetail(params: {
     <pre>${viewer.errors.length ? json(viewer.errors) : "None."}</pre>
     <details><summary>Viewer context: page, connection, render stats, device</summary><pre>${json(viewer.context)}</pre></details>
     <details><summary>Browser tabs</summary><pre>${json(browser.tabs)}</pre></details>
-    <h2>${nextStatus === "resolved" ? "Resolve" : "Reopen"}</h2>
+    ${report.readOnly ? "<p>This older report is read-only to preserve its original expiration.</p>" : `<h2>${nextStatus === "resolved" ? "Resolve" : "Reopen"}</h2>
     <form method="post" action="${ADMIN_REPORTS_PATH}/${escapeHtml(report.id)}/status">
       <input type="hidden" name="status" value="${nextStatus}" />
       <textarea name="note" placeholder="What was found or done (optional)"></textarea>
       <div class="actions"><button class="btn btn-primary" type="submit">${nextStatus === "resolved" ? "Mark resolved" : "Reopen"}</button></div>
-    </form>`,
+    </form>`}`,
   );
 }

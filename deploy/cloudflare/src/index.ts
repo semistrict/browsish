@@ -123,6 +123,7 @@ import {
   getReportFile,
   isReportFileName,
   listReports,
+  isActiveReport,
   parseReportRef,
   reportedTabId,
   FREEZES_PER_HOUR,
@@ -6002,7 +6003,7 @@ async function serveAdminReports(
   }
 
   const id = parseReportRef(rest[0] ?? "");
-  if (!id) return reply(new Response("Not found\n", { status: 404 }));
+  if (!id || !isActiveReport(id)) return reply(new Response("Not found\n", { status: 404 }));
   const base = `${ADMIN_REPORTS_PATH}/${id}`;
 
   if (rest.length === 1 && request.method === "GET") {
@@ -6030,7 +6031,7 @@ async function serveAdminReports(
       new Response(chromiumFrameJpeg(bytes, frame), {
         headers: {
           "Content-Type": "image/jpeg",
-          "Cache-Control": "private, max-age=3600",
+          "Cache-Control": "no-store",
           "X-Content-Type-Options": "nosniff",
           "X-Chromium-Scene": String(frame.sceneSeq),
         },

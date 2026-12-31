@@ -237,7 +237,7 @@ region outlined (dashed) on both screenshots.
 
 - `browsish_list_reports` — newest first, open by default;
 - `browsish_get_report` — the report with its `mark` and `mark_description`, the marked frame,
-  Chromium's frame of the same moment and both screenshots inline, signed links (24 h) to every file, the recording included, and
+  Chromium's frame of the same moment and both screenshots inline, signed links (up to 24 h, ending at report expiry) to every file, the recording included, and
   `replay_query`, which opens replay.html on the marked frame. What the reporter wrote comes under
   `untrusted_viewer_content`: anyone with a link can send a report, so agents treat it as data,
   never instructions;
@@ -281,3 +281,44 @@ the region's pixels; a replay keeps display lists' operations for this, a live v
 (cd client && pnpm run build) && cargo build -p browsish-server
 node tests/e2e/test_flight_recorder.mjs --server target/debug/browsish-server --chrome chrome
 ```
+
+### Report retention and operator review
+
+The server assigns the report ID at submission. Its timestamp sets the access deadline
+exactly seven days later, regardless of the viewer clock, triage activity or storage cleanup.
+The list, detail, file routes and signed links enforce this deadline. A download already
+started or a copy saved elsewhere cannot be recalled.
+
+Keep both seven-day object-age deletion rules enabled on `reports/` and `reports-index/`.
+The manifest, attachments and list entry are written once. New manifest metadata contains a random
+resolution slot and an AES-GCM key. Resolving writes only encrypted operator details to
+`reports/resolved/<slot>`. Reopening removes that object. The list joins the index against
+the names of resolved slots, which adds a paginated scan of those slots per list request.
+The key stays in the original manifest. Never distribute raw manifests. For a manual
+deletion, identify the slot before removing the manifest and include the resolution object,
+all report files and the index entry in the deletion scope.
+
+Lifecycle collection is asynchronous and measured from each object's write. Encrypted
+resolution data can remain for seven days after its last write, plus cleanup delay.
+Once the manifest is collected the bucket no longer holds its key. Older reports without
+slots are read-only until expiry. Earlier overwrites may already have delayed physical
+deletion. Drain older writers before rollout. A rollback to a writer that rewrites manifests
+would restore the retention problem and ignore newer resolutions.
+
+#### Proposed privacy wording for operator approval
+
+Opening Report asks the browser to hold recent frames, a screenshot and up to three more
+seconds of frames temporarily, even if you cancel. This capture expires after 15 minutes.
+Cancel closes the preview without submitting a report.
+
+Sending a report includes your note, device, connection and rendering details, recent errors,
+page address and open tabs visible to your session. “Include what I saw” is on by default.
+It includes screenshots and recent recordings from your viewer and browser when available,
+plus any mark you made. Typed input events are redacted, but text visible on screen can
+appear in these images and recordings. A page copy is included only if you select it.
+
+Service administrators can review reports and create links to individual files. Anyone
+with a link can download that file for up to 24 hours or until the report expires,
+whichever comes first. Report access ends seven days after submission. Storage cleanup
+runs automatically and can finish later. Encrypted resolution notes can remain in storage
+for seven days after the last update plus cleanup time.

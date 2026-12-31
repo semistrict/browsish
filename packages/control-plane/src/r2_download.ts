@@ -44,7 +44,7 @@ export async function serveObjectDownload(
     "Content-Type": file.contentType,
     "Content-Disposition": `${disposition}; filename="${safeFilename}"`,
     "Accept-Ranges": "bytes",
-    "Cache-Control": "private, max-age=300",
+    "Cache-Control": key.startsWith("reports/") ? "no-store" : "private, max-age=300",
     "Referrer-Policy": "no-referrer",
     "Access-Control-Allow-Origin": "*",
     // Files are data, never a page of this site: no sniffing into HTML, no scripts if opened.

@@ -5,7 +5,8 @@ import { REPORT_FILE_TTL_SEC, signReportFileToken, verifyReportFileToken } from 
 import type { SignedDownload } from "./r2_download.ts";
 import {
   isReportFileName,
-  isReportId,
+  isActiveReport,
+  reportExpiresAt,
   REPORT_FILES,
   reportFileKey,
   type ReportFileName,
@@ -22,7 +23,7 @@ export async function reportFileUrl(
   const token = await signReportFileToken(secret, {
     reportId,
     name,
-    exp: Math.floor(Date.now() / 1000) + REPORT_FILE_TTL_SEC,
+    exp: Math.min(Math.floor(reportExpiresAt(reportId) / 1000), Math.floor(Date.now() / 1000) + REPORT_FILE_TTL_SEC),
   });
   return `${origin}${REPORT_FILE_PATH}${token}`;
 }
@@ -33,7 +34,7 @@ export async function resolveReportFileLink(
   token: string,
 ): Promise<SignedDownload | null> {
   const payload = await verifyReportFileToken(secret, token);
-  if (!payload || !isReportId(payload.reportId) || !isReportFileName(payload.name)) return null;
+  if (!payload || !isActiveReport(payload.reportId) || !isReportFileName(payload.name)) return null;
   return {
     key: reportFileKey(payload.reportId, payload.name),
     contentType: REPORT_FILES[payload.name].contentType,
