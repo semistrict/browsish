@@ -6,7 +6,8 @@
 //   reports/<id>/report.json         StoredReport
 //   reports/<id>/<file>              the files in REPORT_FILES that the report has
 //   reports-index/<id>               empty; customMetadata is the report's ReportSummary,
-//                                    so one list call lists reports, newest first
+//                                    with a random lookup id for the resolution overlay
+//   reports/resolved/<random>       encrypted resolution, present only while resolved
 
 import type { ObjectBody, ObjectStore } from "./object_store.ts";
 
@@ -139,6 +140,8 @@ export interface BrowserSide {
 }
 
 export interface StoredReport {
+  /** Older submissions cannot be updated without rewriting their manifest. */
+  readOnly?: boolean;
   id: string;
   reference: string;
   createdAt: string;
@@ -169,6 +172,20 @@ export interface ReportSummary {
 export const reportFileKey = (id: string, name: string) => `reports/${id}/${name}`;
 const indexKey = (id: string) => `reports-index/${id}`;
 
+const RESOLVED = "reports/resolved/";
+const COUNTDOWN_EPOCH = 32503680000000;
+const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+// The server mints the id at intake. Unlike object timestamps it survives updates,
+// and file downloads can enforce the same deadline without fetching the manifest.
+export function reportExpiresAt(id: string): number {
+  return COUNTDOWN_EPOCH - parseInt(id.slice(0, 9), 36) + RETENTION_MS;
+}
+
+export function isActiveReport(id: string): boolean {
+  return isReportId(id) && Date.now() < reportExpiresAt(id);
+}
+
 const ID_RE = /^[0-9a-z]{13}$/;
 export function isReportId(id: string): boolean {
   return ID_RE.test(id);
@@ -179,7 +196,7 @@ export function isReportId(id: string): boolean {
  * newest first), then four random characters.
  */
 export function newReportId(nowMs: number, random: () => number = Math.random): string {
-  const countdown = (32503680000000 - nowMs).toString(36).padStart(9, "0");
+  const countdown = (COUNTDOWN_EPOCH - nowMs).toString(36).padStart(9, "0");
   let tail = "";
   for (let i = 0; i < 4; i++) tail += Math.floor(random() * 36).toString(36);
   return countdown + tail;
@@ -302,10 +319,26 @@ function summarize(report: StoredReport): ReportSummary {
   };
 }
 
-async function writeIndex(bucket: ObjectStore, report: StoredReport): Promise<void> {
-  await bucket.put(indexKey(report.id), "", {
-    customMetadata: summarize(report) as unknown as Record<string, string>,
-  });
+// Only the immutable manifest carries the key. A late resolution can leave
+// ciphertext awaiting lifecycle collection, never a new copy of viewer data,
+// the operator's note, identity, or the report id in plaintext.
+interface Triage {
+  slot: string;
+  key: number[];
+}
+
+async function readManifest(bucket: ObjectStore, id: string) {
+  if (!isActiveReport(id)) return null;
+  const obj = await bucket.get(reportFileKey(id, "report.json"));
+  if (!obj) return null;
+  // Keep key material out of report JSON, including for older MCP readers.
+  const metadata = obj.customMetadata?.triage;
+  const triage: Triage | undefined = metadata ? JSON.parse(metadata) : undefined;
+  return { report: await obj.json<StoredReport>(), triage };
+}
+
+async function resolutionKey(triage: Triage) {
+  return crypto.subtle.importKey("raw", new Uint8Array(triage.key), "AES-GCM", false, ["encrypt", "decrypt"]);
 }
 
 /**
@@ -325,17 +358,31 @@ export async function storeReport(
     });
     stored.files[name] = { bytes: data.size };
   }
+  const triage: Triage = { slot: crypto.randomUUID(), key: Array.from(crypto.getRandomValues(new Uint8Array(32))) };
   await bucket.put(reportFileKey(report.id, "report.json"), JSON.stringify(stored), {
+    customMetadata: { triage: JSON.stringify(triage) },
     httpMetadata: { contentType: "application/json" },
   });
-  await writeIndex(bucket, stored);
+  await bucket.put(indexKey(report.id), "", {
+    customMetadata: { ...summarize(stored), slot: triage.slot },
+  });
   return stored;
 }
 
 export async function getReport(bucket: ObjectStore, id: string): Promise<StoredReport | null> {
-  if (!isReportId(id)) return null;
-  const obj = await bucket.get(reportFileKey(id, "report.json"));
-  return obj ? ((await obj.json()) as StoredReport) : null;
+  const manifest = await readManifest(bucket, id);
+  if (!manifest) return null;
+  const { triage, report } = manifest;
+  if (!triage) return { ...report, readOnly: true };
+  const obj = await bucket.get(RESOLVED + triage.slot);
+  if (!obj) return report;
+  const data = new Uint8Array(await obj.arrayBuffer());
+  const plain = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: data.subarray(0, 12) }, await resolutionKey(triage), data.subarray(12),
+  );
+  report.status = "resolved";
+  report.resolution = JSON.parse(new TextDecoder().decode(plain));
+  return report;
 }
 
 export async function getReportFile(
@@ -344,7 +391,7 @@ export async function getReportFile(
   name: ReportFileName,
   range?: Headers,
 ): Promise<ObjectBody | null> {
-  if (!isReportId(id)) return null;
+  if (!isActiveReport(id)) return null;
   return bucket.get(reportFileKey(id, name), range ? { range } : undefined);
 }
 
@@ -359,6 +406,14 @@ export async function listReports(
   const asked = Number(options.limit ?? 50);
   const limit = Number.isFinite(asked) ? Math.max(1, Math.min(Math.floor(asked), 200)) : 50;
   const reports: ReportSummary[] = [];
+  // List opaque slots in batches instead of issuing a HEAD for every report.
+  const resolved = new Set<string>();
+  let cursor: string | undefined;
+  do {
+    const page = await bucket.list({ prefix: RESOLVED, cursor, limit: 1000 });
+    for (const obj of page.objects) resolved.add(obj.key.slice(RESOLVED.length));
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
   let pageCursor: string | undefined;
   for (;;) {
     const page = await bucket.list({
@@ -368,8 +423,10 @@ export async function listReports(
       ...(pageCursor ? { cursor: pageCursor } : options.cursor ? { startAfter: options.cursor } : {}),
     });
     for (const obj of page.objects) {
-      const meta = obj.customMetadata as unknown as ReportSummary | undefined;
-      if (!meta?.id) continue;
+      const entry = obj.customMetadata as unknown as (ReportSummary & { slot?: string }) | undefined;
+      if (!entry || !isActiveReport(entry.id)) continue;
+      const { slot, ...meta } = entry;
+      if (slot && resolved.has(slot)) meta.status = "resolved";
       if (options.status && meta.status !== options.status) continue;
       reports.push(meta);
       if (reports.length === limit) return { reports, cursor: obj.key };
@@ -388,13 +445,22 @@ export async function setReportStatus(
   by: string,
   nowIso: string,
 ): Promise<StoredReport | null> {
-  const report = await getReport(bucket, id);
-  if (!report) return null;
+  const manifest = await readManifest(bucket, id);
+  if (!manifest) return null;
+  const { triage, report } = manifest;
+  // Pre-migration reports have no immutable key. Never backfill by rewriting them.
+  if (!triage) return null;
+  const path = RESOLVED + triage.slot;
   report.status = status;
   report.resolution = status === "resolved" ? { note: note.slice(0, MAX_NOTE_CHARS), by, at: nowIso } : null;
-  await bucket.put(reportFileKey(id, "report.json"), JSON.stringify(report), {
-    httpMetadata: { contentType: "application/json" },
-  });
-  await writeIndex(bucket, report);
+  if (report.resolution) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const plain = new TextEncoder().encode(JSON.stringify(report.resolution));
+    const encrypted = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await resolutionKey(triage), plain);
+    if (!isActiveReport(id)) return null;
+    await bucket.put(path, new Blob([iv, encrypted]));
+  } else {
+    await bucket.delete(path);
+  }
   return report;
 }

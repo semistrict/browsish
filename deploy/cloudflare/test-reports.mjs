@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { signReportFileToken } from "@browsish/control-plane/auth";
 import { handleMcpHttpRequest } from "@browsish/control-plane/mcp";
 import { reportTools } from "@browsish/control-plane/mcp_reports";
 import { readCapped, receiveReport } from "@browsish/control-plane/report_intake";
@@ -13,6 +14,7 @@ import { REPORT_FILE_PATH, reportFileUrl, resolveReportFileLink } from "@browsis
 import {
   admitReport,
   getReport,
+  getReportFile,
   listReports,
   newReportId,
   parseFreezeId,
@@ -39,12 +41,16 @@ class FakeR2 {
           : new Uint8Array(value);
     this.objects.set(key, { bytes, customMetadata: { ...(opts.customMetadata ?? {}) } });
   }
+  async delete(key) {
+    this.objects.delete(key);
+  }
   async get(key) {
     const o = this.objects.get(key);
     if (!o) return null;
     const text = () => new TextDecoder().decode(o.bytes);
     return {
       size: o.bytes.length,
+      customMetadata: o.customMetadata,
       body: o.bytes,
       text: async () => text(),
       json: async () => JSON.parse(text()),
@@ -256,7 +262,7 @@ test("an admin's report page leads with the marked frame, the region outlined", 
 
 test("stored reports list newest first, by status, a page at a time", async () => {
   const bucket = new FakeR2();
-  const ids = [3, 2, 1].map((i) => newReportId(1_700_000_000_000 + i * 1000, () => 0));
+  const ids = [3, 2, 1].map((i) => newReportId(Date.now() - (4 - i) * 1000, () => 0));
   for (const [i, id] of ids.entries()) {
     await storeReport(bucket, reportOf(id, `note ${i}`), { "screenshot.png": new Blob([new Uint8Array([9])]) });
   }
@@ -278,7 +284,7 @@ test("stored reports list newest first, by status, a page at a time", async () =
 });
 
 test("a report file link names that file only, until it expires", async () => {
-  const id = newReportId(1_700_000_000_000, () => 0);
+  const id = newReportId(Date.now(), () => 0);
   const link = await reportFileUrl(SECRET, ORIGIN, id, "recording.brec.gz");
   assert.ok(link.startsWith(`${ORIGIN}${REPORT_FILE_PATH}`));
   const token = link.slice(`${ORIGIN}${REPORT_FILE_PATH}`.length);
@@ -298,7 +304,7 @@ test("a report file link names that file only, until it expires", async () => {
 
 test("admins' MCP tools list, read and resolve reports; others do not get them", async () => {
   const bucket = new FakeR2();
-  const id = newReportId(1_700_000_000_000, () => 0);
+  const id = newReportId(Date.now(), () => 0);
   const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
   const base = reportOf(id, "the header jitters");
   await storeReport(bucket, { ...base, viewer: { ...base.viewer, mark: MARK } }, {
@@ -378,7 +384,7 @@ function intake(bucket, overrides = {}) {
         files: { "reference.png": { bytes: 2 } },
       };
     },
-    nowMs: 1_700_000_000_000,
+    nowMs: Date.now(),
     ...overrides,
   };
 }
@@ -427,4 +433,70 @@ test("readCapped stops reading past its limit", async () => {
   const stream = (n) => new Blob([new Uint8Array(n)]).stream();
   assert.equal((await readCapped(stream(10), 10)).length, 10);
   assert.equal(await readCapped(stream(11), 10), null);
+});
+
+test("late triage never renews the submission or permits access after seven days", async (t) => {
+  const start = Date.UTC(2026, 11, 1);
+  const end = start + 7 * 86_400_000;
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const bucket = new FakeR2();
+  const id = newReportId(start);
+  const file = "screenshot.png";
+  await storeReport(bucket, reportOf(id, "synthetic viewer note"), { [file]: new Blob(["fixture"]) });
+  const originals = new Map(bucket.objects);
+  const update = (status) => setReportStatus(bucket, id, status, "synthetic resolution", "fixture", new Date().toISOString());
+
+  t.mock.timers.setTime(end - 60_000);
+  const link = await reportFileUrl(SECRET, ORIGIN, id, file);
+  const token = link.slice((ORIGIN + REPORT_FILE_PATH).length);
+  // A previously issued link can have a longer lifetime than its report.
+  const legacy = await signReportFileToken(SECRET, { reportId: id, name: file, exp: end / 1000 + 3600 });
+  assert.ok(await resolveReportFileLink(SECRET, token));
+  assert.ok(await resolveReportFileLink(SECRET, legacy));
+  await update("resolved");
+  assert.equal((await listReports(bucket, { status: "resolved" })).reports.length, 1);
+  await update("open");
+  assert.equal((await getReport(bucket, id)).resolution, null);
+  assert.equal(bucket.objects.size, originals.size);
+
+  t.mock.timers.setTime(end - 1);
+  const result = await update("resolved");
+  assert.equal(result.resolution.note, "synthetic resolution");
+  assert.deepEqual(await getReport(bucket, id), result);
+  assert.ok(await getReportFile(bucket, id, file));
+  assert.equal("triage" in result, false);
+  assert.equal("slot" in (await listReports(bucket)).reports[0], false);
+  for (const [key, entry] of originals) assert.equal(bucket.objects.get(key), entry, key);
+  const extras = [...bucket.objects].filter(([key]) => !originals.has(key));
+  assert.equal(extras.length, 1);
+  assert.ok(!extras[0][0].includes(id));
+  assert.ok(!new TextDecoder().decode(extras[0][1].bytes).includes("synthetic"));
+
+  // Simulate delayed lifecycle collection. Even the index and file still exist.
+  t.mock.timers.setTime(end);
+  assert.equal(await getReport(bucket, id), null);
+  assert.equal(await getReportFile(bucket, id, file), null);
+  assert.deepEqual((await listReports(bucket)).reports, []);
+  assert.equal(await update("open"), null);
+  assert.equal(await update("resolved"), null);
+  assert.equal(await resolveReportFileLink(SECRET, token), null);
+  assert.equal(await resolveReportFileLink(SECRET, legacy), null);
+  assert.equal(bucket.objects.get(extras[0][0]), extras[0][1]);
+});
+
+test("pre-migration reports stay readable without refreshing either object", async () => {
+  const bucket = new FakeR2();
+  const id = newReportId(Date.now());
+  const report = { ...reportOf(id, "legacy fixture"), files: {} };
+  await bucket.put(`reports/${id}/report.json`, JSON.stringify(report));
+  await bucket.put(`reports-index/${id}`, "", { customMetadata: { id, status: "open" } });
+  const originals = new Map(bucket.objects);
+  const older = await getReport(bucket, id);
+  assert.equal(older.readOnly, true);
+  const html = await renderReportDetail({ report: older, fileHref: (n) => n, replayHref: null }).text();
+  assert.match(html, /read-only/);
+  assert.doesNotMatch(html, /<form .*\/status"/);
+  assert.equal(await setReportStatus(bucket, id, "resolved", "", "fixture", new Date().toISOString()), null);
+  assert.equal((await listReports(bucket)).reports[0].status, "open");
+  for (const [key, entry] of originals) assert.equal(bucket.objects.get(key), entry);
 });
