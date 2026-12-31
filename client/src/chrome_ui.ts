@@ -114,6 +114,7 @@ export interface ChromeUiCallbacks {
   /** Page tabs shown in the tab strip. */
   getTabs: () => TabInfo[];
   getCurrentUrl: () => string;
+  getPendingAddress?: () => string | undefined;
   getCurrentTitle: () => string;
   navigate: (url: string) => void;
   navAction: (action: 0 | 1 | 2) => void;
@@ -909,12 +910,7 @@ export class ChromeUiController {
     this.wakeOverlay.hide();
   }
 
-  public onMetaUpdate(
-    url: string,
-    title: string,
-    canGoBack: boolean,
-    canGoForward: boolean,
-  ): void {
+  public showMobileAddress(url: string, title: string): void {
     if (this.mobileUrlLabel) {
       const host = displayHost(url);
       this.mobileUrlLabel.textContent = host;
@@ -922,6 +918,9 @@ export class ChromeUiController {
       const mobileRevealLabel = document.getElementById("mobile-reveal-label");
       if (mobileRevealLabel) mobileRevealLabel.textContent = host;
     }
+  }
+
+  public updateHistoryButtons(canGoBack: boolean, canGoForward: boolean): void {
     if (this.mobileBackBtn) this.mobileBackBtn.disabled = !canGoBack;
     if (this.mobileFwdBtn) this.mobileFwdBtn.disabled = !canGoForward;
   }
@@ -2355,7 +2354,7 @@ export class ChromeUiController {
     ) {
       return;
     }
-    const cur = this.cb.getCurrentUrl();
+    const cur = this.cb.getPendingAddress?.() ?? this.cb.getCurrentUrl();
     this.mobileUrlInput.value = cur && cur !== "about:blank" ? cur : "";
     this.syncMobileUrlClearButton();
     this.mobileBar.classList.add("editing");

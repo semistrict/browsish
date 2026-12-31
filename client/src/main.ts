@@ -3,6 +3,7 @@ import { Downlink } from "./transport/downlink";
 import { AudioStream } from "./audio/stream";
 import { BvsAudioPlayer } from "./audio/player";
 import { BackgroundPause } from "./background_pause";
+import { MobileNavigation } from "./mobile_navigation";
 import { PauseGate } from "./pause_gate";
 import {
   createChromeAutoHideController,
@@ -1167,6 +1168,16 @@ async function boot() {
     }
   };
 
+  let remoteLoading = false;
+  const mobileNavigation = new MobileNavigation(
+    document.getElementById("navigation-cover")!,
+    [canvas, a11yRoot, ...(mobileKbd ? [mobileKbd] : [])],
+    () => {
+      chromeUi?.showMobileAddress(currentUrl, currentTitle);
+      setLoadingUi(remoteLoading);
+    },
+  );
+
   const onPageMeta = (meta: {
     url: string;
     title: string;
@@ -1189,14 +1200,18 @@ async function boot() {
       cursorRegions = null;
       lastHitPassThrough = false;
     }
+    remoteLoading = meta.isLoading;
+    mobileNavigation.onMeta(currentUrl, meta.url, meta.isLoading);
     currentUrl = meta.url;
     currentTitle = meta.title;
-    setLoadingUi(meta.isLoading, urlChanged && meta.isLoading);
+    const address = mobileNavigation.address;
+    setLoadingUi(!!address || meta.isLoading, !address && urlChanged && meta.isLoading);
     if (document.activeElement !== urlInput) {
       urlInput.value = meta.url;
     }
     document.title = meta.title;
-    chromeUi?.onMetaUpdate(meta.url, meta.title, meta.canGoBack, meta.canGoForward);
+    chromeUi?.showMobileAddress(address ?? meta.url, address ? "" : meta.title);
+    chromeUi?.updateHistoryButtons(meta.canGoBack, meta.canGoForward);
     collab?.onTabOrUrlChanged();
     const prevServerCursor = lastServerCursor;
     lastServerCursor = meta.cursor;
@@ -2076,6 +2091,7 @@ async function boot() {
       canvas.focus();
       return;
     }
+    mobileNavigation.finish();
     pendingTabSelectId = tabId;
     pendingTabSelectAt = performance.now();
     activeTabId = tabId;
@@ -2100,6 +2116,7 @@ async function boot() {
     const chosen = currentTabs.find((t) => t.tabId === tabId);
     if (chosen) {
       currentUrl = chosen.url;
+      chromeUi?.showMobileAddress(chosen.url, chosen.title);
       setLoadingUi(chosen.isLoading, chosen.isLoading);
       if (document.activeElement !== urlInput) {
         urlInput.value = chosen.url;
@@ -2160,6 +2177,7 @@ async function boot() {
     // The injected Share buttons link to the tab the page shows.
     document.body.dataset.tabId = String(displayActiveId);
     if (displayActiveId !== prevActiveId) {
+      mobileNavigation.finish();
       resetClickTracking();
       closeContextMenu();
       viewZoom.reset();
@@ -2414,8 +2432,16 @@ async function boot() {
       getTabs: () => currentTabs,
       getCurrentUrl: () => currentUrl,
       getCurrentTitle: () => currentTitle,
+      getPendingAddress: () => mobileNavigation.address,
       navigate: (url) => {
-        if (!isUrlLocked()) backend?.navigate(url);
+        if (isUrlLocked() || !backend) return;
+        cancelTouchMomentum();
+        resetMpDocScroll();
+        chromeAutoHide.resetForNavigation(0);
+        mobileNavigation.begin(url);
+        chromeUi?.showMobileAddress(url, "");
+        setLoadingUi(true, true);
+        backend.navigate(url);
       },
       navAction: (action) => backend?.navAction(action),
       tabCreate: (url) => {
@@ -2555,6 +2581,7 @@ async function boot() {
       case "connectionFailed":
       case "sessionConflict":
       case "sessionTakenOver":
+        mobileNavigation.finish();
         sound?.setConnected(false);
         break;
     }
@@ -2562,6 +2589,7 @@ async function boot() {
       case "status":
         sound?.setConnected(ev.connected && ev.transport !== "WebTransport");
         downlink.setConnected(ev.connected);
+        if (!ev.connected) mobileNavigation.finish();
         onStatus(ev.connected, ev.transport);
         break;
       case "fatalClose":
@@ -2585,6 +2613,7 @@ async function boot() {
         onPageMeta(ev);
         break;
       case "pageWithheld":
+        if (ev.withheld) mobileNavigation.finish();
         onPageWithheld(ev.withheld);
         break;
       case "clipboardCopy":
@@ -2617,6 +2646,7 @@ async function boot() {
         onFileChooserOpened(ev.backendDomNodeId, ev.multiple);
         break;
       case "downloadReady":
+        mobileNavigation.finish();
         onDownloadReady(ev.downloadId, ev.filename, ev.sizeBytes);
         break;
       case "cursorRegions":
@@ -2637,6 +2667,7 @@ async function boot() {
         );
         break;
       case "sceneViewport":
+        mobileNavigation.onScene();
         onSceneViewport(ev.viewportW, ev.viewportH, ev.contentH, ev.clearColor);
         break;
       case "multiplayerState": {
@@ -3462,6 +3493,7 @@ async function boot() {
   // Touch gesture recognizer: 1:1 finger scroll + inertial momentum fling,
   // two-finger pinch-zoom + pan, tap + soft-keyboard proxy, and 520ms long-press contextmenu.
   const touchController = new TouchController(canvas, {
+    nativePanEnabled: () => window.__BROWSISH_NATIVE__?.handlesTouchScroll?.() ?? false,
     onTouchStart: () => {
       flushPendingMove();
       closeSelectPopup(true);

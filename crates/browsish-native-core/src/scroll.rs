@@ -1136,6 +1136,40 @@ mod tests {
     }
 
     #[test]
+    fn a_hundred_point_drag_moves_the_page_and_the_browser_a_hundred_points() {
+        let start = Instant::now();
+        let mut predictor = ScrollPredictor::default();
+        let node = ScrollNode {
+            scroll_id: 1,
+            parent_scroll_id: 0,
+            viewport_rect: Rect::xywh(0.0, 0.0, 390.0, 792.0),
+            content_w: 390.0,
+            content_h: 2400.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            input: None,
+        };
+        predictor.sync_from_server(&[node], 0, start);
+        let mut wire = ScrollWire::new(33);
+        let mut rails = ScrollRails::default();
+        rails.down(150.0, 300.0);
+        let mut sent = 0.0;
+        let mut send = |p: ScrollPacket| sent += p.delta_y;
+        let mut last_y = 300.0;
+        for (i, y) in [290.0, 260.0, 230.0, 240.0, 200.0].into_iter().enumerate() {
+            let seq = i as u64 + 1;
+            let now = start + Duration::from_millis(seq * 8);
+            rails.move_to(150.0, y);
+            let (dx, dy) = rails.scroll(0.0, last_y - y);
+            wire.wheel(&mut predictor, 1, 150.0, 300.0, dx, dy, seq, now, &mut send);
+            assert_eq!(predictor.get_offset(1).1, 300.0 - y);
+            last_y = y;
+        }
+        wire.tick(&mut predictor, start + Duration::from_millis(80), &mut send);
+        assert_eq!(sent, 100.0);
+    }
+
+    #[test]
     fn predicts_and_reconciles_scroll() {
         let mut pred = ScrollPredictor::default();
         let t0 = Instant::now();

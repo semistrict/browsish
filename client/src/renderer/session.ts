@@ -532,6 +532,8 @@ export class RemoteSession {
     this.confirmConnected();
     switch (msg.kind) {
       case "PageMeta":
+        // Notify the UI of the first scene after navigation even at the same size.
+        if (msg.isLoading) this.lastSceneW = 0;
         this.emit({
           type: "pageMeta",
           url: msg.url,

@@ -475,6 +475,8 @@ export interface TouchControllerCallbacks {
   onTap: (x: number, y: number, clickCount: number) => void;
   onScroll: (x: number, y: number, deltaX: number, deltaY: number) => void;
   onFling?: (x: number, y: number, vxPxPerMs: number, vyPxPerMs: number) => boolean;
+  /** UIKit already includes the motion preceding WebKit's pointercancel. */
+  nativePanEnabled?: () => boolean;
   onCancelFling?: () => void;
   onPinch: (
     scaleFactor: number,
@@ -488,7 +490,7 @@ export interface TouchControllerCallbacks {
   onLongPress?: (x: number, y: number, clientX: number, clientY: number) => void;
 }
 
-type GestureState = "idle" | "pending" | "scroll" | "longpress" | "pinch" | "pinch_cooldown";
+type GestureState = "idle" | "pending" | "nativePan" | "scroll" | "longpress" | "pinch" | "pinch_cooldown";
 
 /**
  * Unified touch gesture recognizer for `#surface`:
@@ -733,6 +735,11 @@ export class TouchController {
         this.clearLongPressTimer();
         this.clearPendingTapTimer();
         this.suppressedTapByMomentum = false;
+        // Choose one owner for the entire drag, including any momentum.
+        if (!this.callbacks.isZoomed() && this.callbacks.nativePanEnabled?.()) {
+          this.state = "nativePan";
+          return;
+        }
         this.state = "scroll";
         this.scrollAnchorX = this.startX;
         this.scrollAnchorY = this.startY;

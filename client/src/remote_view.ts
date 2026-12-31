@@ -50,6 +50,7 @@ export interface BrowsishNativeBridge {
     recording?: boolean;
     audioStream?: boolean;
   };
+  handlesTouchScroll?(): boolean;
   createView(viewId: number, config: RemoteSessionConfig): void;
   setViewRect(
     viewId: number,

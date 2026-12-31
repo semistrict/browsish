@@ -20,6 +20,9 @@ let iosNativeBridgeJS: String = #"""
     platform: "ios-metal",
     capabilities: { capture: true, recording: true },
 
+    handlesTouchScroll() {
+      return lastNativeTouchAllowed === true;
+    },
     createView(viewId, config) {
       post({ type: "view.create", viewId, config });
     },
@@ -36,6 +39,9 @@ let iosNativeBridgeJS: String = #"""
       scheduleNativeTouchCheck();
     },
     command(viewId, name, args) {
+      // The page shield is already in the DOM. Close the native input path
+      // before sending Go, without waiting for the next animation frame.
+      if (name === "navigate") checkNativeTouchAllowed();
       post({ type: "view.cmd", viewId, name, args });
     },
     fling(viewId, x, y, vx, vy) {

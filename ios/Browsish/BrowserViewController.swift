@@ -689,8 +689,8 @@ extension BrowserViewController: UIGestureRecognizerDelegate {
         shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
         // Allow `flingCatchRecognizer` to observe touchesBegan alongside `nativeScrollPan` and
-        // `WKWebView` without delaying taps or pans. Once `nativeScrollPan` begins, it cancels
-        // `WKWebView`'s pending touch so `touch.ts` never double-scrolls.
+        // `WKWebView` without delaying taps or pans. WebKit can see some moves
+        // before cancellation, so the bridge also tells it when UIKit owns pans.
         if gestureRecognizer === flingCatchRecognizer || otherGestureRecognizer === flingCatchRecognizer {
             return true
         }
@@ -729,6 +729,7 @@ extension BrowserViewController: WKScriptMessageHandler {
                 switch kind {
                 case "nativeTouch.allow":
                     nativeTouchScrollAllowed = (obj["enabled"] as? Bool) ?? false
+                    nativeScrollPan?.isEnabled = nativeTouchScrollAllowed
                     return
                 case "clipboard.paste":
                     handleNativePaste()

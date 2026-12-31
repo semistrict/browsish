@@ -923,6 +923,38 @@
         min-height: 0;
         overflow: hidden;
       }
+      #navigation-cover:not([hidden]) {
+        position: absolute;
+        inset: 0;
+        z-index: 15;
+        display: grid;
+        place-items: center;
+        background: var(--bg);
+        touch-action: none;
+        cursor: progress;
+      }
+      #navigation-cover::before {
+        content: "";
+        width: 22px;
+        height: 22px;
+        border: 2px solid var(--border);
+        border-top-color: var(--accent);
+        border-radius: 50%;
+        animation: navigation-spin 0.8s linear infinite;
+      }
+      @keyframes navigation-spin {
+        to { transform: rotate(360deg); }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #navigation-cover::before {
+          animation: none;
+          content: "Loading…";
+          width: auto;
+          height: auto;
+          border: none;
+          color: var(--muted);
+        }
+      }
       #devtools-splitter {
         flex-shrink: 0;
         background: var(--border);
@@ -3847,6 +3879,7 @@
           tabindex="-1"
         />
         <div id="a11y-root" role="region" aria-label="Remote web page"></div>
+        <div id="navigation-cover" role="status" aria-label="Loading page" hidden></div>
         <div id="prompt-bar" role="alertdialog" aria-label="Browser permission prompt"></div>
         <div id="js-dialog-backdrop" role="dialog" aria-modal="true" aria-label="Page dialog"></div>
         <div id="notif-toast" role="status" aria-live="polite"></div>

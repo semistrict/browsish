@@ -414,8 +414,7 @@ pub unsafe extern "C" fn browsish_ios_touch_scroll_end(
     let Some(host) = (unsafe { host.as_mut() }) else {
         return;
     };
-    host.core
-        .touch_scroll_end(vx_px_per_ms, vy_px_per_ms, &mut host.platform);
+    host.core.touch_scroll_end(vx_px_per_ms, vy_px_per_ms);
 }
 
 #[cfg(test)]

@@ -293,43 +293,19 @@ impl NativeHostCore {
     }
 
     /// Finishes a native 120Hz touch drag and launches railed inertial fling physics.
-    pub fn touch_scroll_end(
-        &mut self,
-        vx_px_per_ms: f32,
-        vy_px_per_ms: f32,
-        platform: &mut impl HostPlatform,
-    ) {
-        let (anchor_x, anchor_y, rvx, rvy, started) = {
-            let Some(view) = self.active_view.as_mut() else {
-                return;
-            };
-            let (rvx, rvy) = view.touch_rails.fling(vx_px_per_ms, vy_px_per_ms);
-            let rvx = rvx.clamp(-8.0, 8.0);
-            let rvy = rvy.clamp(-8.0, 8.0);
-            let (ax, ay) = view.touch_anchor;
-            let now = Instant::now();
-            let started = view.kinetic.start(ax, ay, rvx, rvy, now);
-            if started {
-                view.recorder.record_fling(ax, ay, rvx, rvy, now);
-            }
-            (ax, ay, rvx, rvy, started)
+    pub fn touch_scroll_end(&mut self, vx_px_per_ms: f32, vy_px_per_ms: f32) {
+        let Some(view) = self.active_view.as_mut() else {
+            return;
         };
-        if started {
-            let allow_immediate = !self.config.defer_render_to_tick;
-            let moved = self.apply_wheel_inner(
-                anchor_x,
-                anchor_y,
-                rvx * 8.0,
-                rvy * 8.0,
-                false,
-                allow_immediate,
-                platform,
-            );
-            if !moved {
-                if let Some(view) = self.active_view.as_mut() {
-                    view.kinetic.cancel();
-                }
-            }
+        let (vx, vy) = view.touch_rails.fling(vx_px_per_ms, vy_px_per_ms);
+        let vx = vx.clamp(-8.0, 8.0);
+        let vy = vy.clamp(-8.0, 8.0);
+        let (x, y) = view.touch_anchor;
+        let now = Instant::now();
+        // The display link integrates from this instant. Applying an extra
+        // frame here would advance the page before any time has elapsed.
+        if view.kinetic.start(x, y, vx, vy, now) {
+            view.recorder.record_fling(x, y, vx, vy, now);
         }
     }
 
@@ -1375,6 +1351,11 @@ impl NativeHostCore {
                         }
                         if let Some(js_ev) = server_msg_to_js_event(&msg) {
                             if matches!(msg, ServerMessage::PageMeta { .. }) {
+                                // A new document can have exactly the old one's dimensions.
+                                // Report its first scene so the address bar can reveal it.
+                                if matches!(msg, ServerMessage::PageMeta { is_loading: true, .. }) {
+                                    view.last_scene_size = None;
+                                }
                                 view.last_page_meta_event = Some(js_ev.clone());
                             } else if matches!(msg, ServerMessage::TabList { .. }) {
                                 view.last_tab_list_event = Some(js_ev.clone());
