@@ -1,18 +1,62 @@
-# Run Browsish browsers on a Linux node
+# Run Browsish browsers on a Hotbed fleet or a dedicated Linux node
 
 The Cloudflare Worker still authenticates users, enforces sharing and quotas, schedules sleep
 and checkpoints, and stores encrypted profiles in R2. Selected browser instances run in
 Firecracker guests on the operator's node. Deployments still use Cloudflare Containers for the
 one-time runtime import and warm-up. Unselected instances stay on Cloudflare.
 
-This uses Hotbed's guest kernel and the same machined and Firecracker binaries, with a separate
-machined service, local disk store, cgroups and VM UIDs. No build session, repo checkout,
-Git credentials, or connection to the Hotbed controller is involved. Each VM starts from the
-small Browsish boot image and mounts the deployed runtime from R2 using the existing
-`browsish-runtime` script. Keep the node's boot image in sync when changing that script,
-`browsish-volume`, the pinned cladefs binaries or the boot Dockerfile.
+In both modes each VM starts from the small Browsish boot image and mounts the deployed
+runtime from R2 using the existing `browsish-runtime` script. Build a new boot image when
+changing that script, `browsish-volume`, the guest agent, the pinned cladefs binaries or the
+boot Dockerfile. No build session, repo checkout or Git credentials belong in the VM.
 
-## Install
+## Hotbed fleet
+
+Use a Hotbed controller and Linux amd64 workers with the sandbox API enabled. Hotbed selects an
+eligible node on each cold boot. Browsish keeps only the controller address and a unique ID for
+the lifetime of that VM. An expired or lost VM gets a new ID and a higher profile placement
+token on the next start. A controller outage leaves the placement intact. Do not migrate a live
+browser by replaying its start environment. Sleep it and wake it to request fresh placement.
+
+1. Build the guest archive from the repository root with Go 1.27 and Docker. This exports
+   `/init` and the boot tools without installing a service on the build host.
+
+   ```sh
+   deploy/runner/build.sh --guest "$HOME/browsish-boot-v1.tar"
+   ```
+
+2. Register the same archive on every eligible worker before starting it. Install it as
+   `sandboxes/browsish-boot-v1.tar` beneath that node's `machined --images` directory. Check
+   its SHA-256 against the build output and use a fresh alias for each new archive. Reserve
+   2 vCPUs, 4096 MiB RAM and 20 GiB sparse disk per VM. Only include trusted production
+   machines in the eligible pool. The browser guest receives the profile storage credentials.
+3. Authorize a service key for this image in Hotbed's `SANDBOX_CLIENTS`. In a private file
+   outside the checkout, configure Browsish with the HTTPS controller origin, the alias without
+   `.tar`, the 64-character lowercase hex key and one test instance ID. For example, with the
+   service key in a protected file containing one line, run
+
+   ```sh
+   umask 077
+   mkdir -p ~/.config/browsish
+   jq -Rn '{backend:"hotbed", origin:"https://hotbed.example.com", image:"browsish-boot-v1",
+     token:input, instances:["example-instance-id"]}' < "$SANDBOX_KEY_FILE" \
+     > ~/.config/browsish/runner.json
+   ```
+
+4. Follow [Deploy and verify](#deploy-and-verify). The Worker uses the controller's
+   `/v1/sandboxes/{id}` routes for create, renew, exec, stop and HTTP/WebSocket traffic.
+   It requests public egress and ports 4747, 4748 and 4749. Hotbed's create acknowledgement
+   means the guest has started its entrypoint. Browsish waits for the profile mount and
+   Chromium health check before reporting readiness. The five-minute lease is renewed on
+   the browser's regular alarm, normally every two minutes.
+
+## Dedicated node
+
+Without a `backend` field the Worker uses the original direct runner. This uses Hotbed's guest
+kernel and the same machined and Firecracker binaries, with a separate machined service, local
+disk store, cgroups and VM UIDs. There is no connection to the Hotbed controller in this mode.
+
+### Install
 
 Use a trusted Linux amd64 host with KVM, systemd, Docker, Go 1.27, jq, Python 3 and the
 matching Hotbed installation of `/usr/local/bin/machined`, `/usr/local/bin/firecracker` and the
@@ -33,7 +77,7 @@ CLIs supply both `KERNEL` and `KERNEL_SHA256` for a matching managed vmlinux. Th
 checks the private copy against the digest. It preserves existing keys. Run the smoke check
 with a free slot. It uses a guest-local bucket, verifies cladefs and HTTP, then removes the VM.
 
-## Connect
+### Connect
 
 1. Create a named Cloudflare Tunnel with a dedicated HTTPS hostname pointing to
    `http://127.0.0.1:4751` on the node. Enable WebSockets and bypass caching for the whole
@@ -50,30 +94,34 @@ with a free slot. It uses a guest-local bucket, verifies cladefs and HTTP, then 
      > ~/.config/browsish/runner.json
    ```
 
-3. With the production Cloudflare login and account settings described in
-   [DEPLOY.md](../../docs/DEPLOY.md), from a clean checkout of origin/main run
+## Deploy and verify
 
-   ```sh
-   scripts/ship.sh cloudflare --runner ~/.config/browsish/runner.json
-   ```
+With the production Cloudflare login and account settings described in
+[DEPLOY.md](../../docs/DEPLOY.md), from a clean checkout of origin/main run
 
-   This writes the JSON as the Worker's `BROWSISH_RUNNER` secret. Subsequent ships keep it.
-   Start with one disposable test browser. Sleep it first if already running. On wake check
-   `runner: "self-hosted"` and `ready: true` in its status. Verify a page loads, input and CDP
-   work, and a cookie and local storage survive sleep and wake with
-   [test-profile-volume.mjs](../cloudflare/test-profile-volume.mjs).
-4. Add IDs to the list or set `instances` to the string `"*"` for every browser. Ship with
-   the file again. A full or unreachable node, or a runtime still being imported, fails the
-   selected boot without starting a paid browser. Existing VMs finish on their current host.
-   For rollback ship with `instances: []`, sleep every running self-hosted browser, then wake
-   on Cloudflare. Drain before changing the origin, rotating keys or removing the secret.
+```sh
+scripts/ship.sh cloudflare --runner ~/.config/browsish/runner.json
+```
+
+This writes the JSON as the Worker's `BROWSISH_RUNNER` secret. Subsequent ships keep it.
+Start with one disposable test browser. Sleep it first if already running. On wake check
+`runner: "hotbed"` for fleet placement or `runner: "self-hosted"` for a direct node, and
+`ready: true` in its status. Verify a page loads, input and CDP work, and a cookie and local
+storage survive sleep and wake with [test-profile-volume.mjs](../cloudflare/test-profile-volume.mjs).
+
+Add IDs to the list or set `instances` to the string `"*"` for every browser. Ship with
+the file again. Lack of capacity, an unreachable runner or a runtime still being imported
+fails the selected boot without starting a paid browser. Existing VMs finish on their current
+host. For rollback ship with `instances: []`, sleep every running self-hosted browser, then
+wake on Cloudflare. Drain before switching backends, changing the origin, rotating keys or
+removing the secret.
 
 ## Operations and trust
 
 The Worker saves a random ID for each VM in the browser's Durable Object before starting it.
 Only authenticated requests may act on that ID. Guest commands travel over host-only vsock.
-The three forwarded ports carry the browser, MCP and desktop bridge traffic. The node reaps
-exited guests and stops a VM if the Worker stops renewing its lease for 15 minutes. A normal
+The three forwarded ports carry the browser, MCP and desktop bridge traffic. The direct runner
+reaps exited guests and stops a VM after 15 minutes without renewal. A normal
 sleep waits for profile upload before destruction. A failed host can lose recent unsynced
 writes. The next boot takes the profile with a higher placement token.
 
@@ -84,6 +132,6 @@ allows globally routable destinations through machined. Direct browsing uses the
 IP. Verify exit-node behavior separately before relying on it. Some kernels need the image's
 userspace WireGuard fallback and machined may restrict UDP.
 
-Inspect `systemctl status browsish-runner browsish-vm` and
+On a dedicated node inspect `systemctl status browsish-runner browsish-vm` and
 `journalctl -u browsish-runner -u browsish-vm`. Restarting browsish-vm terminates guests.
 Drain first. A runner restart interrupts open sockets and rediscovers live VMs.

@@ -1,4 +1,4 @@
-import { Runner, runnerConfig, selected } from "./runner";
+import { RUNNER_SIZE, Runner, runnerConfig, selected } from "./runner";
 import { DurableObject } from "cloudflare:workers";
 import { buildInjectedClientSnippet } from "@browsish/control-plane/client_snippet";
 import { shimKeyEvent } from "@browsish/control-plane/key_event_shim";
@@ -1234,14 +1234,31 @@ export class BrowsishContainer extends DurableObject<Env> {
   private machine(): Container | Runner | undefined {
     const cloud = this.ctx.container;
     if (!cloud || cloud.running) return cloud;
-    if (!this.env.BROWSISH_RUNNER && !this.getState("runner_boot")) return cloud;
+    if (this.runner?.running) return this.runner;
     const boot = this.getState("runner_boot");
     const config = runnerConfig(this.env.BROWSISH_RUNNER);
-    if (boot && !config) throw new Error("Drain runner VMs before removing BROWSISH_RUNNER");
+    if (!config) {
+      if (boot) throw new Error("Drain runner VMs before removing BROWSISH_RUNNER");
+      return cloud;
+    }
     if (!boot && !selected(config, this.browserId ?? this.getState("instance_id"))) return cloud;
-    return this.runner ??= new Runner(config!, cloud.images, boot, id => {
-      if (id) this.setState("runner_boot", id);
-      else this.deleteState("runner_boot");
+
+    // A different controller cannot tell us whether the previous VM is gone.
+    // Older placements without an endpoint record always used a direct runner.
+    const endpoint = [config.backend ?? "direct", config.origin].join(" ");
+    if (boot && (this.getState("runner_endpoint") ?? "direct " + config.origin) !== endpoint) {
+      throw new Error("Drain runner VMs before switching endpoints");
+    }
+    return this.runner ??= new Runner(config, cloud.images, boot, id => {
+      this.ctx.storage.transactionSync(() => {
+        if (id) {
+          this.setState("runner_boot", id);
+          this.setState("runner_endpoint", endpoint);
+        } else {
+          this.deleteState("runner_boot");
+          this.deleteState("runner_endpoint");
+        }
+      });
     });
   }
 
@@ -3123,8 +3140,8 @@ export class BrowsishContainer extends DurableObject<Env> {
       return Response.json({
         instanceId,
         mode,
-        runner: container instanceof Runner ? "self-hosted" : "cloudflare",
-        instance: container instanceof Runner ? { vcpu: 2, memoryMib: 4096, diskMb: 20480 } : INSTANCE,
+        runner: container instanceof Runner ? container.backend : "cloudflare",
+        instance: container instanceof Runner ? RUNNER_SIZE : INSTANCE,
         idleShutdownMs: IDLE_SHUTDOWN_MS,
         inputIdleShutdownMs: INPUT_IDLE_SHUTDOWN_MS,
         running: container.running,

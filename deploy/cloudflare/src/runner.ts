@@ -1,21 +1,38 @@
 import type { ContainerExecRunner } from "@browsish/control-plane/profile_volume";
 
-interface Config {
+interface CommonConfig {
   origin: string;
   token: string;
   instances: string[] | "*";
 }
 
+type Config = CommonConfig & (
+  | { backend?: "direct" }
+  | { backend: "hotbed"; image: string }
+);
+
+type Control = "start" | "stop" | "renew" | "exec";
+const PORTS = [4747, 4748, 4749];
+// The browser DO renews at least every two minutes while the VM is running.
+const LEASE_SECONDS = 300;
+export const RUNNER_SIZE = { vcpu: 2, memoryMib: 4096, diskMb: 20480 } as const;
+
 export function runnerConfig(raw: string | undefined): Config | null {
   if (!raw) return null;
   try {
-    const { origin, token, instances } = JSON.parse(raw);
+    const { origin, token, instances, backend, image } = JSON.parse(raw);
     const url = new URL(origin);
     if (
       url.protocol === "https:" && origin === url.origin &&
       typeof token === "string" && /^[a-f0-9]{64}$/.test(token) &&
       (instances === "*" || (Array.isArray(instances) && instances.every(id => typeof id === "string")))
-    ) return { origin, token, instances };
+    ) {
+      const common = { origin, token, instances };
+      if ((backend === undefined || backend === "direct") && image === undefined) return common;
+      if (backend === "hotbed" && typeof image === "string" && image.trim() && image === image.trim()) {
+        return { ...common, backend, image };
+      }
+    }
   } catch {}
   // Never include the secret (including JSON parser diagnostics) in a log.
   throw new Error("Invalid BROWSISH_RUNNER secret");
@@ -45,39 +62,64 @@ export class Runner implements ContainerExecRunner {
   }
 
   get running() { return this.boot !== null; }
+  get backend() { return this.config.backend === "hotbed" ? "hotbed" : "self-hosted"; }
 
-  private async send(op: string, request: Request): Promise<Response> {
+  private async send(op: Control | number, request: Request): Promise<Response> {
     const id = this.boot;
     if (!id) throw new Error("Runner has no active VM");
     const url = new URL(this.config.origin);
     const target = new URL(request.url);
-    url.pathname = target.pathname;
-    url.search = target.search;
     const headers = new Headers(request.headers);
-    headers.delete("host");
-    headers.set("X-Runner-Key", this.config.token);
-    headers.set("X-Runner-Id", id);
-    headers.set("X-Runner-Op", op);
-    // An absolute path from the viewer must never choose the destination or
-    // carry our credentials along on a redirect.
+    for (const name of ["host", "x-runner-key", "x-runner-id", "x-runner-op", "x-sandbox-key"]) {
+      headers.delete(name);
+    }
+
+    // Only the DO chooses a control operation. A viewer URL always stays
+    // beneath a declared guest port, even for a path starting with "//".
+    const fleet = this.config.backend === "hotbed";
+    if (fleet) {
+      const base = `/v1/sandboxes/${id}`;
+      url.pathname = typeof op === "number"
+        ? `${base}/ports/${op}${target.pathname}`
+        : `${base}/${op === "start" ? "create" : op}`;
+      headers.set("X-Sandbox-Key", this.config.token);
+    } else {
+      url.pathname = target.pathname;
+      headers.set("X-Runner-Key", this.config.token);
+      headers.set("X-Runner-Id", id);
+      headers.set("X-Runner-Op", String(op));
+    }
+    url.search = target.search;
     const res = await fetch(url, {
       method: request.method, headers, body: request.body, signal: request.signal,
       redirect: "manual", cache: "no-store",
     });
-    if (res.status === 410 && res.headers.get("X-Runner-State") === "gone" && id === this.boot) {
+    const stateHeader = fleet ? "X-Sandbox-State" : "X-Runner-State";
+    if (res.status === 410 && res.headers.get(stateHeader) === "gone" && id === this.boot) {
       this.setBoot(null);
     }
     return res;
   }
 
-  private async control(op: string, payload?: unknown): Promise<Response> {
+  private async control(op: Control, payload?: unknown): Promise<Response> {
+    const id = this.boot;
     const res = await this.send(op, new Request("https://runner/", {
-      method: "POST", body: JSON.stringify(payload), signal: AbortSignal.timeout(op === "renew" ? 5000 : 100_000),
+      method: "POST",
+      headers: payload === undefined ? {} : { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(op === "renew" ? 5000 : 100_000),
     }));
     if (op === "renew" && !this.running) return res;
-    if (res.status !== (op === "exec" ? 200 : 204)) {
+    const ack = this.config.backend === "hotbed" && (op === "start" || op === "renew");
+    if (res.status !== (op === "exec" || ack ? 200 : 204)) {
       await res.body?.cancel();
       throw new Error(`Runner ${op} failed (HTTP ${res.status})`);
+    }
+    if (ack) {
+      const reply = await res.json<{ id: string; expiresAt: number }>();
+      if (reply.id !== id || !Number.isFinite(reply.expiresAt) || reply.expiresAt <= Date.now()) {
+        throw new Error("Hotbed returned an invalid sandbox lease");
+      }
     }
     return res;
   }
@@ -90,7 +132,16 @@ export class Runner implements ContainerExecRunner {
     // Remember the placement before sending anything. If the response is
     // lost, cleanup and recovery still address this exact boot.
     this.setBoot(crypto.randomUUID().replaceAll("-", ""));
-    await this.control("start", { env: options.env, maintenance: !!options.entrypoint });
+    const guest = { env: options.env, maintenance: !!options.entrypoint };
+    await this.control("start", this.config.backend === "hotbed" ? {
+      ...guest,
+      image: this.config.image,
+      vcpus: RUNNER_SIZE.vcpu,
+      memoryMiB: RUNNER_SIZE.memoryMib,
+      network: "public",
+      ports: PORTS,
+      leaseSeconds: LEASE_SECONDS,
+    } : guest);
   }
 
   async destroy(): Promise<void> {
@@ -100,11 +151,14 @@ export class Runner implements ContainerExecRunner {
   }
 
   async setInactivityTimeout(_durationMs?: number): Promise<void> {
-    if (this.boot) await this.control("renew");
+    if (this.boot) {
+      await this.control("renew", this.config.backend === "hotbed" ? { leaseSeconds: LEASE_SECONDS } : undefined);
+    }
   }
 
   getTcpPort(port: number): Pick<Fetcher, "fetch"> {
-    return { fetch: (input, init) => this.send(String(port), new Request(input, init)) };
+    if (!PORTS.includes(port)) throw new Error("Unexpected browser port");
+    return { fetch: (input, init) => this.send(port, new Request(input, init)) };
   }
 
   async run(args: string[], env?: Record<string, string>, stdin?: string) {

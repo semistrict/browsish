@@ -66,3 +66,129 @@ test("an outage preserves placement, confirmed loss frees it", async t => {
   await runner.setInactivityTimeout();
   assert.equal(boot, null);
 });
+
+const fleet = { ...config, backend: "hotbed", image: "browsish-boot" };
+
+test("Hotbed requires an explicit operator image and a known backend", () => {
+  assert.deepEqual(runnerConfig(JSON.stringify(fleet)), fleet);
+  for (const invalid of [
+    { ...config, backend: "hotbed" },
+    { ...fleet, image: " " },
+    { ...fleet, backend: "direct" },
+    { ...fleet, backend: "typo" },
+  ]) assert.throws(() => runnerConfig(JSON.stringify(invalid)), /Invalid BROWSISH_RUNNER/);
+});
+
+test("Hotbed schedules one VM, restores its lease and routes only the declared ports", async t => {
+  let boot = null;
+  const create = () => new Runner(fleet, images, boot, id => { boot = id; });
+  const env = { BROWSISH_RUNTIME_CELL: "3/abc", CLADEFSD_TOKEN: "42" };
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.match(boot, /^[0-9a-f]{32}$/);
+    const prefix = `/v1/sandboxes/${boot}/`;
+    assert.equal(url.origin, config.origin);
+    assert.ok(url.pathname.startsWith(prefix));
+    assert.equal(init.headers.get("x-sandbox-key"), config.token);
+    for (const name of ["host", "x-runner-key", "x-runner-id", "x-runner-op"]) {
+      assert.equal(init.headers.has(name), false);
+    }
+    assert.equal(init.redirect, "manual");
+    const op = url.pathname.slice(prefix.length);
+    calls.push(op);
+    if (op.startsWith("ports/")) {
+      assert.equal(url.search, "?a=1&a=2");
+      assert.equal(init.headers.get("upgrade"), "websocket");
+      assert.equal(init.headers.get("x-browsish-readonly"), "1");
+      return new Response("upstream", { status: 410 });
+    }
+    assert.equal(init.method, "POST");
+    if (op === "stop") {
+      assert.equal(init.body, null);
+      return new Response(null, { status: 204 });
+    }
+    assert.equal(init.headers.get("content-type"), "application/json");
+    const body = await new Response(init.body).json();
+    if (op === "exec") {
+      assert.deepEqual(body, { args: ["cmd"], env: { TEST: "1" }, stdin: "in" });
+      return Response.json({ stdout: "out", stderr: "err", exitCode: 3 });
+    }
+    if (op === "create") {
+      assert.deepEqual(body, {
+        image: fleet.image, vcpus: 2, memoryMiB: 4096, network: "public",
+        ports: [4747, 4748, 4749], leaseSeconds: 300, env, maintenance: false,
+      });
+    } else {
+      assert.equal(op, "renew");
+      assert.deepEqual(body, { leaseSeconds: 300 });
+    }
+    return Response.json({ id: boot, state: "running", expiresAt: Date.now() + 300000 });
+  });
+  await create().start({ image: "tiny", env });
+  const restored = create();
+  assert.equal(restored.backend, "hotbed");
+  await restored.setInactivityTimeout();
+  assert.deepEqual(await restored.run(["cmd"], { TEST: "1" }, "in"), {
+    stdout: "out", stderr: "err", exitCode: 3,
+  });
+  assert.throws(() => restored.getTcpPort(80));
+  for (const port of [4747, 4748, 4749]) {
+    await restored.getTcpPort(port).fetch("http://container//example.org/ws?a=1&a=2", {
+      headers: {
+        "x-sandbox-key": "forged", "x-runner-key": "forged", "x-runner-op": "stop",
+        "x-runner-id": "forged", "x-browsish-readonly": "1", upgrade: "websocket",
+      },
+    });
+    assert.ok(restored.running);
+  }
+  await restored.destroy();
+  assert.equal(boot, null);
+  assert.deepEqual(calls, ["create", "renew", "exec", "ports/4747//example.org/ws",
+    "ports/4748//example.org/ws", "ports/4749//example.org/ws", "stop"]);
+});
+
+test("Hotbed refuses stale lease acknowledgements and keeps failed placements addressable", async t => {
+  let boot = null;
+  const runner = new Runner(fleet, images, null, id => { boot = id; });
+  const call = t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal((await new Response(init.body).json()).maintenance, true);
+    return new Response(null, { status: 503 });
+  });
+  await assert.rejects(runner.start({ image: "tiny", entrypoint: ["sleep", "infinity"] }), /503/);
+  assert.ok(boot);
+  const original = boot;
+  for (const reply of [{ id: "wrong", expiresAt: Date.now() + 300000 }, { id: boot, expiresAt: 1 }]) {
+    call.mock.mockImplementation(async () => Response.json(reply));
+    await assert.rejects(runner.setInactivityTimeout(), /invalid sandbox lease/);
+    assert.equal(boot, original);
+  }
+  call.mock.mockImplementation(async () => new Response(null, {
+    status: 410, headers: { "x-sandbox-state": "gone" },
+  }));
+  await runner.setInactivityTimeout();
+  assert.equal(boot, null);
+});
+
+test("a delayed loss response cannot retire a replacement VM", async t => {
+  const first = "a".repeat(32);
+  let boot = first;
+  const runner = new Runner(fleet, images, boot, id => { boot = id; });
+  const old = Promise.withResolvers();
+  t.mock.method(globalThis, "fetch", async url => {
+    if (url.pathname.endsWith("/stop")) return new Response(null, { status: 204 });
+    if (url.pathname.endsWith("/create")) {
+      return Response.json({ id: boot, state: "running", expiresAt: Date.now() + 300000 });
+    }
+    return old.promise;
+  });
+
+  const pending = runner.getTcpPort(4747).fetch("http://container/api/activity");
+  await runner.destroy();
+  await runner.start({ image: "tiny" });
+  const second = boot;
+  assert.notEqual(second, first);
+  old.resolve(new Response(null, { status: 410, headers: { "x-sandbox-state": "gone" } }));
+  await pending;
+  assert.equal(boot, second);
+  assert.ok(runner.running);
+});

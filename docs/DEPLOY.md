@@ -53,8 +53,8 @@ sudo systemctl enable --now browsish-server
 
 ## 4. Cloudflare Containers (`deploy/cloudflare/`)
 
-To run selected browsers on a Linux KVM node and keep the Cloudflare Worker, dashboard and R2
-profiles, see [the self-hosted runner](../deploy/runner/README.md).
+To run selected browsers on a Hotbed fleet or a dedicated Linux KVM node while keeping the
+Cloudflare Worker, dashboard and R2 profiles, see [the self-hosted runner](../deploy/runner/README.md).
 
 `deploy/cloudflare/` deploys the Linux `browsish-chrome` runtime bundle on Cloudflare Containers using the `durable_object` scheduling policy, OpenID Connect login via [bouncer.semistrict.com](https://bouncer.semistrict.com), HS256 JWT capability URLs, one SQLite Durable Object (`BrowsishContainer`) per browser profile instance, one SQLite Durable Object (`BrowsishUser`) per authenticated user, cladefs profile volume persistence in R2, account-wide Tailscale exit nodes, iOS Home Screen PWA & Web Push, and automatic idle shutdown.
 
