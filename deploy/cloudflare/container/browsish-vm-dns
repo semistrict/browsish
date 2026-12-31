@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# machined answers DNS at the guest gateway. That address is local to the VM,
+# so a query sent through an exit node needs a resolver reachable from the exit.
+# Use the same resolver as browsish-exitd, which handles exit0 independently.
+set -euo pipefail
+
+# After output DNAT Linux looks up the route again without the original UID.
+# Carry the selected tunnel across that lookup, ahead of the non-Chrome rule
+# at 4990. If the tunnel goes away, never send a marked query out via main.
+route_dns() {
+  local pref=$1 mark=$2 table=$3
+  while ip -4 rule del pref "$pref" fwmark "$mark" 2>/dev/null; do :; done
+  while ip -4 rule del pref "$((pref+1))" fwmark "$mark" 2>/dev/null; do :; done
+  ip -4 rule add pref "$((pref+1))" fwmark "$mark" unreachable
+  ip -4 rule add pref "$pref" fwmark "$mark" lookup "$table"
+}
+route_dns 4970 0xb520 52
+route_dns 4972 0xb540 54
+
+# Mark every packet, including subsequent queries from the same socket.
+# Match by interface name so connections and switches after boot work too.
+nft -f - <<'RULES'
+destroy table ip browsish_dns
+table ip browsish_dns {
+  chain mark_dns {
+    type filter hook output priority mangle; policy accept;
+    meta skuid 1000 ip daddr 10.0.2.1 meta l4proto { udp, tcp } th dport 53 meta mark set oifname map { "tailscale0" : 0xb520, "wg0" : 0xb540 }
+  }
+  chain output {
+    type nat hook output priority dstnat; policy accept;
+    ip daddr 10.0.2.1 meta mark { 0xb520, 0xb540 } meta l4proto { udp, tcp } th dport 53 dnat to 1.1.1.1
+  }
+}
+RULES

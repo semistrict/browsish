@@ -184,7 +184,10 @@ export class Runner implements ContainerExecRunner {
     // Remember the placement before sending anything. If the response is
     // lost, cleanup and recovery still address this exact boot.
     this.setBoot(crypto.randomUUID().replaceAll("-", ""));
-    const guest = { env: options.env, maintenance: !!options.entrypoint };
+    const guest = {
+      env: { ...options.env, BROWSISH_MICROVM: "1" },
+      maintenance: !!options.entrypoint,
+    };
     await this.control("start", this.config.backend === "hotbed" ? {
       ...guest,
       image: this.config.image,

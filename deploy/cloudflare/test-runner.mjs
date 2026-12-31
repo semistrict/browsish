@@ -28,6 +28,10 @@ test("boot, recovery, stdin, proxy credentials, sleep and stale replies", async 
     assert.equal(init.redirect, "manual");
     const op = init.headers.get("x-runner-op");
     sent.push(op);
+    if (op === "start") {
+      const { env } = await new Response(init.body).json();
+      assert.equal(env.BROWSISH_MICROVM, "1");
+    }
     if (op === "exec") {
       assert.equal((await new Response(init.body).json()).stdin, "input");
       return Response.json({ exitCode: 1, stdout: "ok", stderr: "" });
@@ -131,7 +135,7 @@ test("Hotbed schedules one VM, restores its lease and routes only the declared p
     if (op === "create") {
       assert.deepEqual(body, {
         image: fleet.image, vcpus: 2, memoryMiB: 4096, network: "public",
-        ports: [4747, 4748, 4749], leaseSeconds: 300, env, maintenance: false,
+        ports: [4747, 4748, 4749], leaseSeconds: 300, env: { ...env, BROWSISH_MICROVM: "1" }, maintenance: false,
       });
     } else {
       assert.equal(op, "renew");

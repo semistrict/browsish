@@ -73,6 +73,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     procps \
     tar \
     gzip \
+    nftables \
     iproute2 \
     wireguard-tools \
     wireguard-go \
@@ -102,6 +103,7 @@ RUN chmod +x /usr/local/bin/browsish-exitd /usr/local/bin/browsish-nm-bridge \
        ln -sf /usr/local/bin/browsish-nm-bridge "/usr/local/lib/browsish-nm/$h"; \
      done
 
+COPY --chmod=0755 container/browsish-vm-dns /usr/local/bin/browsish-vm-dns
 COPY --chmod=0755 container/entrypoint.sh /usr/local/bin/browsish-entrypoint
 COPY --chmod=0755 container/browsish-ctl /usr/local/bin/browsish-ctl
 COPY --chmod=0755 container/browsish-volume /usr/local/bin/browsish-volume

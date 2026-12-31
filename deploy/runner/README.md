@@ -146,8 +146,16 @@ Treat the node and tunnel as production infrastructure. The node processes clear
 data, and the guest needs the same R2 credentials and master key as a Cloudflare boot. The
 runner token authorizes guest commands. Keep it out of logs and source control. The VM network
 allows globally routable destinations through machined. Direct browsing uses the node's public
-IP. Verify exit-node behavior separately before relying on it. Some kernels need the image's
-userspace WireGuard fallback and machined may restrict UDP.
+IP. The guest kernel needs nftables with IPv4 NAT. Direct browser traffic and system services
+use the VM gateway for DNS. For Chromium traffic routed through Tailscale or WireGuard, the
+guest sends DNS to 1.1.1.1 through the selected tunnel. The desktop exit daemon handles its
+own DNS forwarding. Some kernels need the image's userspace WireGuard fallback and machined
+may restrict UDP.
+
+Run `sudo deploy/runner/test-dns.sh` on Linux with nftables, iproute2, util-linux and Python 3
+to check DNS routing in an isolated network namespace. When testing a live browser with an
+exit node, verify the page title and body. Chromium can report the requested URL and finish
+loading even when it displays a DNS error.
 
 On a dedicated node inspect `systemctl status browsish-runner browsish-vm` and
 `journalctl -u browsish-runner -u browsish-vm`. Restarting browsish-vm terminates guests.

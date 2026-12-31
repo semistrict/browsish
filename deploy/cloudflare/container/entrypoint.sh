@@ -48,6 +48,11 @@ if [ "${BROWSISH_WAIT_FOR_MIGRATION:-0}" = "1" ]; then
   rm -f "$MIGRATION_READY_FILE"
 fi
 
+# Only Firecracker boots use machined's guest-local DNS gateway.
+if [ "${BROWSISH_MICROVM:-}" = "1" ]; then
+  /usr/local/bin/browsish-vm-dns
+fi
+
 # Built-in ISP WireGuard egress (zero user setup when ISP_EGRESS_POOL is configured on the Worker).
 # Runs before Chrome launches; if the handshake fails, wg-up cleans up and leaves Chrome on direct
 # egress. Unset BROWSISH_WG_CONFIG immediately so Chrome never inherits the private key.
