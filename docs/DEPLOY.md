@@ -233,3 +233,16 @@ pnpm exec cf workers secrets update ISP_EGRESS_POOL --worker browsish --type sec
 ## 5. Google Cloud (`deploy/gcp/`)
 
 `deploy/gcp/` provides a full Google Cloud deployment (**Cloud Run** control plane + **Cloud SQL for PostgreSQL** + **Cloud Storage (GCS)** with cladefs S3 Interoperability + **GCE** per-browser VM pool with configurable warm standby) sharing `@browsish/control-plane` with Cloudflare. See [docs/DEPLOY_GCP.md](DEPLOY_GCP.md) and [`scripts/ship-gcp.sh`](../scripts/ship-gcp.sh).
+
+### Packaged session gate
+
+The Cloudflare stage runs Rust and Worker checks separately, then builds the staged
+Linux image and runs `scripts/test-release-session.sh IMAGE_ID` before deploying any
+Worker. To repeat the session check, use the local image ID with that command from
+the same checkout. Docker needs access to the checkout for read-only test mounts.
+The test runs two fresh Browsish profiles on container loopback with networking
+disabled. A missing image, failed assertion, timeout or absent success record blocks
+shipping. The local report in `target/release-session/<HEAD>.json` identifies the
+checkout and image separately. Frame time includes viewer startup through the first
+observed fixture pixel. Input time ends at the first observed remote DOM change,
+with up to 150 ms between polls. These are smoke diagnostics, not latency targets.
