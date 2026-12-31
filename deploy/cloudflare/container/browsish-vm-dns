@@ -14,8 +14,10 @@ route_dns() {
   ip -4 rule add pref "$((pref+1))" fwmark "$mark" unreachable
   ip -4 rule add pref "$pref" fwmark "$mark" lookup "$table"
 }
-route_dns 4970 0xb520 52
-route_dns 4972 0xb540 54
+# Keep these separate from exitd, which removes priorities 4970–4972
+# whenever its desktop tunnel disconnects.
+route_dns 4960 0xb520 52
+route_dns 4962 0xb540 54
 
 # Mark every packet, including subsequent queries from the same socket.
 # Match by interface name so connections and switches after boot work too.

@@ -3,7 +3,9 @@
 # network namespace with no connection to the host or the Internet.
 set -euo pipefail
 cd "$(dirname "$0")"
-exec unshare -n -- bash -euo pipefail <<'NET'
+# The real exitd cleanup also reads a PID file and stops processes by name.
+exec unshare --net --pid --fork --mount-proc -- bash -euo pipefail <<'NET'
+mount -t tmpfs tmpfs /run
 ip link set lo up
 for dev in eth0 tailscale0 wg0; do
   ip link add "$dev" type dummy
@@ -16,6 +18,11 @@ ip route add default dev eth0
 ip rule add pref 4990 not uidrange 1000-1000 lookup main
 # Run twice to catch duplicated rules on a restart.
 for _ in 1 2; do ../cloudflare/container/browsish-vm-dns; done
+# The desktop tunnel can stop at any time, including after a fresh boot.
+# Check that its cleanup ran and left both DNS routes and guards intact.
+ip rule add pref 4970 ipproto tcp sport 4747 lookup main
+../cloudflare/container/browsish-ctl exitd-stop
+[[ -z $(ip rule show pref 4970) ]]
 [[ $(ip rule show | grep -c 'fwmark 0xb5') == 4 ]]
 nft 'add table ip verify'
 nft 'add chain ip verify sent { type filter hook postrouting priority 200; }'
